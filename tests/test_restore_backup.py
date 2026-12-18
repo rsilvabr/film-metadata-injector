@@ -17,6 +17,7 @@ import json
 import os
 import stat
 import struct
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -41,7 +42,8 @@ SKIP_GROUPS = ("System", "File", "Composite", "ExifTool")
 # ---------------------------------------------------------------------------
 # Minimal multi-page TIFF writer / reader
 # ---------------------------------------------------------------------------
-def make_tiff(path: Path, pages: List[Tuple[int, int, int]], make: Optional[str] = None) -> List[bytes]:
+def make_tiff(path: Path, pages: List[Tuple[int, int, int]], make: Optional[str] = None,
+              seed: int = 0) -> List[bytes]:
     """
     Write an uncompressed 8-bit grayscale TIFF. pages: (width, height,
     NewSubfileType) per page - 0 main image, 1 reduced resolution, 4 mask, as
@@ -52,7 +54,7 @@ def make_tiff(path: Path, pages: List[Tuple[int, int, int]], make: Optional[str]
     pixels: List[bytes] = []
     prev_next_ptr = 4
     for index, (w, h, subfile) in enumerate(pages):
-        data = bytes((x * 7 + y * 13 + index * 51) % 256 for y in range(h) for x in range(w))
+        data = bytes((x * 7 + y * 13 + index * 51 + seed * 97) % 256 for y in range(h) for x in range(w))
         pixels.append(data)
         strip_at = len(out)
         out += data
@@ -157,9 +159,10 @@ class RestoreTestCase(InjectorTestCase):
         }
         self.assertEqual(changed, {}, f"{msg}: tags differ from the original (before, after)")
 
-    def tiff_roll(self, folder: Path, name: str = "scan.tif", pages=((64, 48, 0), (16, 12, 1))) -> Path:
+    def tiff_roll(self, folder: Path, name: str = "scan.tif", pages=((64, 48, 0), (16, 12, 1)),
+                  seed: int = 0) -> Path:
         img = folder / name
-        make_tiff(img, list(pages), make="EPSON")
+        make_tiff(img, list(pages), make="EPSON", seed=seed)
         (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
         return img
 
@@ -447,6 +450,248 @@ class TestHostilePaths(RestoreTestCase):
         result = self.restore(folder)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_same_file(before, img, "long path")
+
+
+def raw_value(path: Path, tag: str) -> bytes:
+    """A tag's value exactly as stored (`exiftool -b`), list items joined by \x1f."""
+    result = subprocess.run(
+        ["exiftool", "-b", "-sep", "\x1f", f"-{tag}", str(path)],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+    )
+    return result.stdout
+
+
+def write_exact(path: Path, *args: str) -> None:
+    fmi.run_exiftool_with_args_file(["-overwrite_original", "-P", *args, str(path)], exact=True)
+
+
+class TestExactValues(RestoreTestCase):
+    """Fix pass B1: values that are not valid UTF-8 came back as the text
+    "base64:...", and TRUE/true/false came back as True/False, while the
+    restore said "restored"."""
+
+    def check(self, img: Path, tags: List[str]) -> None:
+        folder = img.parent
+        before = {t: raw_value(img, t) for t in tags}
+        self.assertTrue(all(before.values()), before)
+        result = self.inject(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self.restore(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual({t: raw_value(img, t) for t in tags}, before)
+
+    def test_latin1_make_and_model(self) -> None:
+        folder = self.tmp / "roll"
+        img = self.make_image(folder / "r.jpg")
+        write_exact(img, "-charset", "exif=latin", "-IFD0:Make=Café Scan", "-IFD0:Model=Modèle 1")
+        self.assertEqual(raw_value(img, "IFD0:Make"), "Café Scan".encode("latin-1"))
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        self.check(img, ["IFD0:Make", "IFD0:Model"])
+
+    def test_values_that_look_like_booleans_numbers_or_base64(self) -> None:
+        folder = self.tmp / "roll"
+        img = self.make_image(folder / "r.jpg")
+        words = ["TRUE", "true", "False", "1.50", "1e5", "007", "base64:QUJD", " lead"]
+        write_exact(img, "-IFD0:Make=TRUE", "-IFD0:Model=1.50",
+                    *[f"-IPTC:Keywords={w}" for w in words], *[f"-XMP-dc:Subject={w}" for w in words])
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        self.check(img, ["IFD0:Make", "IFD0:Model", "IPTC:Keywords", "XMP-dc:Subject"])
+
+    def test_long_iptc_keyword_from_another_program(self) -> None:
+        folder = self.tmp / "roll"
+        img = self.make_image(folder / "r.jpg")
+        write_exact(img, "-m", "-IPTC:Keywords=" + "K" * 80, "-IPTC:Keywords=short")
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        self.check(img, ["IPTC:Keywords"])
+
+    def test_usercomment_that_cannot_be_written_back_blocks_the_image(self) -> None:
+        # A UserComment in Shift-JIS with an undefined character code: ExifTool
+        # reads it as bytes and cannot write it back as it was.
+        folder = self.tmp / "roll"
+        img = self.make_image(folder / "r.jpg")
+        write_exact(img, "-ExifIFD:UserComment=XXXXXXXXXX")
+        raw = img.read_bytes()
+        old = b"ASCII\x00\x00\x00XXXXXXXXXX"
+        self.assertEqual(raw.count(old), 1)
+        img.write_bytes(raw.replace(old, b"\x00" * 8 + "写真屋さん".encode("shift_jis")))
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        before = img.read_bytes()
+
+        result = self.inject(folder)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ExifIFD:UserComment", output)
+        self.assertIn("could not write it back exactly", output)
+        self.assertEqual(img.read_bytes(), before, "the image must not be changed")
+
+
+class TestImageIdentity(RestoreTestCase):
+    """Fix pass B2: the restore found a backup by file name only, so files
+    renamed onto each other's names got each other's original values."""
+
+    def swapped_roll(self) -> Tuple[Path, Path, Path, bytes, bytes]:
+        folder = self.tmp / "roll"
+        a = self.tiff_roll(folder, name="a.tif", seed=1)
+        b = self.tiff_roll(folder, name="b.tif", seed=2)
+        write_exact(a, "-IFD0:Make=SCANNER A")
+        write_exact(b, "-IFD0:Make=SCANNER B")
+        self.inject(folder)
+        a.rename(folder / "t.tif")
+        b.rename(a)
+        (folder / "t.tif").rename(b)
+        return folder, a, b, a.read_bytes(), b.read_bytes()
+
+    def test_files_swapped_after_the_run_are_refused(self) -> None:
+        folder, a, b, a_bytes, b_bytes = self.swapped_roll()
+        result = self.restore(folder)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("image data differ", output)
+        self.assertEqual(a.read_bytes(), a_bytes, "a swapped file must not be touched")
+        self.assertEqual(b.read_bytes(), b_bytes)
+
+    def test_files_swapped_back_restore_normally(self) -> None:
+        folder, a, b, _, _ = self.swapped_roll()
+        a.rename(folder / "t.tif")
+        b.rename(a)
+        (folder / "t.tif").rename(b)
+        result = self.restore(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.read_tags(a).get("EXIF:Make"), "SCANNER A")
+        self.assertEqual(self.read_tags(b).get("EXIF:Make"), "SCANNER B")
+
+    def test_renamed_file_is_left_and_named(self) -> None:
+        folder = self.tmp / "roll"
+        img = self.tiff_roll(folder)
+        self.inject(folder)
+        img.rename(folder / "renamed.tif")
+        injected = (folder / "renamed.tif").read_bytes()
+        result = self.restore(folder)
+        self.assertIn("Backup without its image", result.stdout + result.stderr)
+        self.assertEqual((folder / "renamed.tif").read_bytes(), injected)
+
+
+class TestConcurrentRuns(RestoreTestCase):
+    """Fix pass m1: two runs at once on the same image could delete its backup."""
+
+    def test_an_image_locked_by_another_run_is_left_alone(self) -> None:
+        folder = self.tmp / "roll"
+        img = self.tiff_roll(folder)
+        before = img.read_bytes()
+        backup = fmi.backup_path_for(img, self.backups)
+        with fmi._image_lock(backup):
+            result = self.inject(folder)
+            with self.assertRaises(fmi.BackupBusy):
+                with fmi._image_lock(backup):
+                    pass
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("another run is working on this image", output)
+        self.assertEqual(img.read_bytes(), before)
+        # The lock is gone with its holder: the next run works.
+        result = self.inject(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(backup.is_file())
+        self.assertFalse(backup.with_name(backup.name + ".lock").exists())
+
+
+class TestRestoreFollowUps(RestoreTestCase):
+    """Fix pass minors about the restore and the backup."""
+
+    def test_a_tag_left_once_is_restored_once_the_other_change_is_undone(self) -> None:  # m2
+        folder = self.tmp / "roll"
+        img = self.tiff_roll(folder)
+        self.inject(folder)
+        self.set_tags(img, **{"EXIF:Make": "Leica"})
+        result = self.restore(folder)
+        self.assertIn("IFD0:Make was changed after this tool wrote it", result.stdout + result.stderr)
+        self.assertEqual(self.read_tags(img).get("EXIF:Make"), "Leica")
+        self.set_tags(img, **{"EXIF:Make": "Olympus"})  # the other change is undone
+        result = self.restore(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.read_tags(img).get("EXIF:Make"), "EPSON")
+
+    def test_edit_after_an_interrupted_run_is_not_taken_for_the_runs(self) -> None:  # m4
+        folder = self.tmp / "roll"
+        img = self.tiff_roll(folder)
+        original = img.read_bytes()
+        self.inject(folder)
+        backup = fmi.backup_path_for(img, self.backups)
+        data = json.loads(backup.read_text(encoding="utf-8"))
+        data["entries"][-1]["status"] = "pending"
+        del data["entries"][-1]["after"]
+        backup.write_text(json.dumps(data), encoding="utf-8")
+        img.write_bytes(original)  # the image write never happened...
+        self.set_tags(img, **{"EXIF:Make": "Leica"})  # ...and another program edits it
+        result = self.restore(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.read_tags(img).get("EXIF:Make"), "Leica")
+
+    def test_damaged_entry_is_refused_without_a_traceback(self) -> None:  # m9
+        folder = self.tmp / "roll"
+        img = self.tiff_roll(folder)
+        self.inject(folder)
+        backup = fmi.backup_path_for(img, self.backups)
+        data = json.loads(backup.read_text(encoding="utf-8"))
+        del data["entries"][0]["before"]
+        backup.write_text(json.dumps(data), encoding="utf-8")
+        injected = img.read_bytes()
+        # A run with something to write must not touch the image either.
+        (folder / "film-metadata.ini").write_text(INI.replace("iso=200", "iso=800"), encoding="utf-8")
+        for run in (self.restore, self.inject):
+            result = run(folder)
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Traceback", output)
+            self.assertIn("Damaged or unknown backup file", output)
+            self.assertEqual(img.read_bytes(), injected)
+
+    def test_no_backup_found_is_reported(self) -> None:  # m3
+        folder = self.tmp / "roll"
+        self.tiff_roll(folder)
+        self.inject(folder)
+        result = self.run_injector(str(folder), "--restore", "--backup-root", str(self.tmp / "elsewhere"))
+        self.assertIn("No backup found under", result.stdout + result.stderr)
+
+    def test_small_date_drift_is_put_back_on_a_full_restore(self) -> None:  # m10
+        folder = self.tmp / "roll"
+        img = self.tiff_roll(folder)
+        original = img.stat().st_mtime_ns
+        self.inject(folder)
+        st = img.stat()
+        os.utime(img, ns=(st.st_atime_ns, original + 4_000))  # 4 microseconds off
+        self.restore(folder)
+        self.assertEqual(img.stat().st_mtime_ns, original)
+
+    def test_backup_root_given_with_a_long_path_prefix_is_still_refused(self) -> None:  # m5
+        if os.name != "nt":
+            self.skipTest("Windows path prefix")
+        folder = self.tmp / "roll"
+        img = self.tiff_roll(folder)
+        before = img.read_bytes()
+        root = "\\\\?\\" + str(folder / "bk")
+        result = self.run_injector(str(folder), "--apply", "--backup-root", root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("outside the photo library", result.stdout + result.stderr)
+        self.assertEqual(img.read_bytes(), before)
+
+    def test_backup_root_through_a_junction_is_still_refused(self) -> None:  # m5
+        if os.name != "nt":
+            self.skipTest("Windows junction")
+        folder = self.tmp / "roll"
+        img = self.tiff_roll(folder)
+        (folder / "bk").mkdir()
+        link = self.tmp / "link-to-bk"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(folder / "bk")],
+                              stdin=subprocess.DEVNULL, capture_output=True)
+        if made.returncode != 0:
+            self.skipTest("cannot make a junction here")
+        self.addCleanup(lambda: os.rmdir(link))
+        before = img.read_bytes()
+        result = self.run_injector(str(folder), "--apply", "--backup-root", str(link))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("outside the photo library", result.stdout + result.stderr)
+        self.assertEqual(img.read_bytes(), before)
 
 
 class TestMenuBackupRoot(unittest.TestCase):

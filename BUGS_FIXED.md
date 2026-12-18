@@ -718,3 +718,29 @@ On copies of 17 real scans (Frontier and Noritsu JPEGs, SilverFast TIFFs with 2 
 ### Also in this round
 - `__version__` and `--version`; the version is logged at the start of each run and stored in every backup entry.
 - Menu: the restore screen no longer says "merge-overwrite"; it explains what the restore does. The run and restore wizards ask for the backup folder; the settings menu keeps it.
+
+### v1.1.0-dev1 fix pass (the checker's review of round 1)
+
+The review found that what the round promised works (36 inject + restore runs on real scans: every tag, every page's pixels and the modified date back), but that the restore could still write a wrong value and say "restored".
+
+#### B1: values that are not valid UTF-8, or look like booleans, came back changed
+**Cause:** the backup read the tags with `exiftool -j -b`. ExifTool's JSON writes a value that is not valid UTF-8 as `base64:...` and a value `TRUE`/`true`/`False` as a JSON boolean; the restore wrote the text `base64:Q2Fm6SBTY2Fu` back into `Make`, and `True` for `TRUE`. The check after the restore read the file the same way, so it agreed with itself.
+**Fix:** the backup reads with `-api StructFormat=JSONQ` (every value quoted, as it is). A value that comes as `base64:` is checked against ExifTool's RDF/XML output, which marks binary data, so a binary value is stored as its bytes (`{"base64": ...}`) and a text that starts with `base64:` stays text. Binary values are written back as bytes (`-TAG#<=file`). An IPTC keyword over 64 bytes is written back whole (`-m`). The check after the restore now compares exact values and exits 1 on any difference. A tag that occurs twice in one group, or holds a structure, cannot be stored exactly: that image is not written. A binary original that ExifTool cannot write back (a `UserComment` with an undefined character code, e.g. Shift-JIS) blocks the image too, with the reason. Old v1.0.0 backups that stored a value as a boolean are refused for that image.
+
+#### B2: the restore found a backup by file name only
+**Cause:** files renamed onto each other's names after a run got each other's original values, and the restore said "restored".
+**Fix:** each run records ExifTool's `ImageDataHash` (image data only; no metadata write changes it). The restore refuses a file whose image data differ from those of the newest run to undo (named, untouched, exit 1), and does not undo older runs made on other image data. A rename to a new name stays as it was: file untouched, orphaned backup named. A TIFF recompressed after the run is refused too; `--skip-image-check` restores it when you know it was only recompressed.
+
+#### Minors fixed in the same pass
+- **m1** Two runs at once on the same image could delete its backup. Each image is now locked (a lock file next to its backup, held through backup, write and record, or restore; the operating system frees it if the run dies). A second run leaves the image alone and says so. A run removes only its own backup entry (by run id).
+- **m2** A restore that left some tags (another program changed them) closed them for good. The restore entry now lists the tags it left (and the side-effect tags held with them); a later restore handles them again.
+- **m3** "No backup found" said nothing. A restore that finds no backup at all warns and names the root it read; a single roll folder with images and no backup is named.
+- **m4** After a run killed between its backup and its write, another program's edit was taken for the run's own. Each entry now records what the run meant to write (`intended`); an interrupted run is only credited with tags that hold those values.
+- **m5** The "backup root inside the folder" check compared path text. It now compares real locations (junctions and links followed, `\\?\` stripped). The README says to keep the root on another drive.
+- **m6** The backup is flushed to disk (`fsync`) before it replaces the old one and before the image is written.
+- **m7** A failed backup write no longer leaves its temp file.
+- **m8** see B1 (IPTC keyword over 64 bytes).
+- **m9** Every backup entry is validated on load; anything odd is a damaged backup (image untouched, no traceback).
+- **m10** A restore that brings a file back to its true original also puts back the stored modified date, if it is within a millisecond (the drift of a write ExifTool finished after the injector died). The created date is documented (kept by `-P` to a few microseconds).
+- **m12** The tests' ExifTool check ran without valid console input under pytest and skipped 27 tests as "ExifTool not on PATH". It now passes `stdin=DEVNULL`, as do the script's own ExifTool calls.
+- **m13**, **m14** README: "back to the original" is per backup root, and means every tag, not every byte.

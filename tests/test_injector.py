@@ -47,7 +47,11 @@ TINY_JPEG = base64.b64decode(
 
 def exiftool_available() -> bool:
     try:
-        subprocess.run(["exiftool", "-ver"], capture_output=True, timeout=10, check=True)
+        # stdin=DEVNULL: without it the call fails (WinError 6) when the test
+        # runner has no valid console input, and every test was skipped as
+        # "ExifTool not on PATH" while the run looked green.
+        subprocess.run(["exiftool", "-ver"], stdin=subprocess.DEVNULL, capture_output=True,
+                       timeout=10, check=True)
         return True
     except (OSError, subprocess.SubprocessError):
         return False
@@ -94,7 +98,7 @@ class InjectorTestCase(unittest.TestCase):
             args = (*args, "--backup-root", str(self.tmp / "backups"))
         return subprocess.run(
             [sys.executable, str(INJECTOR), *args],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
             env=env, timeout=300,
         )
 
