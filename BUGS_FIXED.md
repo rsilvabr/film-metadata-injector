@@ -744,3 +744,21 @@ The review found that what the round promised works (36 inject + restore runs on
 - **m10** A restore that brings a file back to its true original also puts back the stored modified date, if it is within a millisecond (the drift of a write ExifTool finished after the injector died). The created date is documented (kept by `-P` to a few microseconds).
 - **m12** The tests' ExifTool check ran without valid console input under pytest and skipped 27 tests as "ExifTool not on PATH". It now passes `stdin=DEVNULL`, as do the script's own ExifTool calls.
 - **m13**, **m14** README: "back to the original" is per backup root, and means every tag, not every byte.
+
+### v1.1.0-dev1 fix pass 2 (the review of the fix pass)
+
+#### B1: `$` or `@` in a path or a value broke the restore
+**Cause:** the restore wrote every argument as an ExifTool `#[CSTR]` line, and ExifTool 13.59 leaves a backslash before `$` and `@` in such a line. A path with `$` or `@` (two roll folders of the library are named for push processing, `P3200@6400`, `FOMAPAN200@400`: 62 images; any `\\host\E$` path) was injected but every restore failed with "File not found"; a value with them came back as `\$`/`\@`.
+**Fix:** no `#[CSTR]` line anywhere. Every argument is a plain argument-file line: with `#^=` ExifTool keeps the value as it is (`$`, `@`, `%`, `#`, quotes, backslashes, leading and trailing spaces), and the image path is written as an absolute plain line. A value with a line break or a NUL goes through a value file (`-TAG#<=file`), as binary values already did. The value files are made only when needed, in a folder without `%` in its path (ExifTool reads `%` there as a format code): the temp folder, else the backup folder.
+
+#### B2: after a lossless TIFF recompress between two runs, the restore stopped halfway (regression of the fix pass)
+**Cause:** a TIFF was recognised by `ImageDataHash`, which changes when tiff-workflow recompresses it; the restore then undid only the runs made after the recompress, said "restored", and its restore entry closed the older runs for good.
+**Fix:** a TIFF is also recognised by a hash of its first page's decoded pixels (tifffile + imagecodecs), which a lossless recompression keeps and another photo does not have; a JPEG still by `ImageDataHash`. If any run to undo was made on other image data, nothing is undone: the file is refused, the runs are named, the file and the backup stay as they are, exit 1. `--skip-image-check` is gone.
+
+#### B3: a TIFF with an EXIF block on every page
+**Cause:** ExifTool's JSON keeps one value per tag and group, so the backup held one page's value and the restore wrote it into every page; the fix pass's "such a file is refused" was not true.
+**Fix:** the backup reads with family-4 copy numbers (`-G1:4`), so a tag that occurs twice is seen, and it walks the TIFF's IFD chain itself: a TIFF with an EXIF block on more than one page is not changed, with the reason (the injection would write into every page's block).
+
+#### Minors
+- An `XMPToolkit` (or another side-effect tag) that is not UTF-8 blocks the image when the run would rewrite its block; after a restore the side-effect tags are checked too, those it restores and those it holds.
+- After an interrupted run, a tag that holds neither its old value nor what the run meant to write (ExifTool cut or trimmed it, or another program changed it) is named and left, not dropped silently.

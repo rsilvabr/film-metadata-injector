@@ -13,6 +13,7 @@ page's pixels back.
 Run:  python -m unittest discover -s tests -v
 """
 
+import importlib.util
 import json
 import os
 import stat
@@ -21,7 +22,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_injector import InjectorTestCase  # noqa: E402
@@ -380,7 +381,6 @@ class TestBackup(RestoreTestCase):
         fmi.run_exiftool_with_args_file(
             ["-overwrite_original", "-EXIF:DateTimeOriginal#^=    :  :     :  :  ",
              "-EXIF:Model#^=  QSS-32_33  ", "-EXIF:UserComment#^=  old\tnote  ", str(img)],
-            exact=True,
         )
         before = self.dump(img)
         self.assertEqual(before["ExifIFD:DateTimeOriginal"], "    :  :     :  :  ")
@@ -462,7 +462,7 @@ def raw_value(path: Path, tag: str) -> bytes:
 
 
 def write_exact(path: Path, *args: str) -> None:
-    fmi.run_exiftool_with_args_file(["-overwrite_original", "-P", *args, str(path)], exact=True)
+    fmi.run_exiftool_with_args_file(["-overwrite_original", "-P", *args, str(path)])
 
 
 class TestExactValues(RestoreTestCase):
@@ -546,7 +546,7 @@ class TestImageIdentity(RestoreTestCase):
         result = self.restore(folder)
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("image data differ", output)
+        self.assertIn("were made on other image data", output)
         self.assertEqual(a.read_bytes(), a_bytes, "a swapped file must not be touched")
         self.assertEqual(b.read_bytes(), b_bytes)
 
@@ -692,6 +692,224 @@ class TestRestoreFollowUps(RestoreTestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("outside the photo library", result.stdout + result.stderr)
         self.assertEqual(img.read_bytes(), before)
+
+
+def make_tiff_exif_per_page(path: Path, exif_per_page: List[List[Tuple[int, int, Any]]]) -> None:
+    """Little-endian TIFF, one 8x8 RGB strip per page, each page with its own ExifIFD."""
+    out = bytearray(b"II*\0" + struct.pack("<I", 0))
+    pix = bytes(range(192))
+    layout = []
+    for i, exif in enumerate(exif_per_page):
+        data_off = len(out)
+        out += pix
+        entries_exif = []
+        for tag, typ, value in exif:
+            if typ == 2:
+                raw = value.encode() + b"\0"
+                voff = len(out)
+                out += raw + (b"\0" if len(raw) % 2 else b"")
+                entries_exif.append((tag, 2, len(raw), voff))
+            else:
+                entries_exif.append((tag, 3, 1, value))
+        exif_off = len(out)
+        out += struct.pack("<H", len(entries_exif))
+        for entry in sorted(entries_exif):
+            out += struct.pack("<HHII", *entry)
+        out += struct.pack("<I", 0)
+        bps_off = len(out)
+        out += struct.pack("<HHH", 8, 8, 8)
+        entries = [(254, 4, 1, 0 if i == 0 else 2), (256, 3, 1, 8), (257, 3, 1, 8), (258, 3, 3, bps_off),
+                   (259, 3, 1, 1), (262, 3, 1, 2), (273, 4, 1, data_off), (277, 3, 1, 3), (278, 3, 1, 8),
+                   (279, 4, 1, 192), (34665, 4, 1, exif_off)]
+        ifd_off = len(out)
+        out += struct.pack("<H", len(entries))
+        for entry in entries:
+            out += struct.pack("<HHII", *entry)
+        layout.append((ifd_off, len(out)))
+        out += struct.pack("<I", 0)
+    struct.pack_into("<I", out, 4, layout[0][0])
+    for (_, pos), (nxt, _) in zip(layout, layout[1:]):
+        struct.pack_into("<I", out, pos, nxt)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(out))
+
+
+def patch_bytes(path: Path, old: bytes, new: bytes) -> None:
+    raw = path.read_bytes()
+    assert raw.count(old) == 1 and len(old) == len(new), (old, raw.count(old))
+    path.write_bytes(raw.replace(old, new))
+
+
+class TestDollarAndAt(RestoreTestCase):
+    """Fix pass 2, B1: the restore wrote its arguments as #[CSTR] lines, and
+    ExifTool 13.59 keeps a backslash before $ and @ there: a path with $ or @
+    could not be restored at all ("File not found"), and a value with them
+    came back with a backslash before the $ or the @."""
+
+    def test_paths_and_values_with_dollar_at_percent_hash_quotes_and_japanese(self) -> None:
+        folder = self.tmp / "180823_FilmBW_P3200@6400 US$5 %d #1 'q' 伊豆沼"
+        img = self.tiff_roll(folder, name="a@b $5 %f #2 'x'.tif")
+        write_exact(img, "-IFD0:Make#^=Scan@Home $5", "-IFD0:Model#^=a\\b \"q\" %d #x 日本 ",
+                    "-IPTC:Keywords#^=@home", "-IPTC:Keywords#^=$5 film", "-IPTC:Keywords#^=back\\slash",
+                    "-XMP-dc:Subject#^=@home")
+        value_file = self.tmp / "uc.txt"
+        value_file.write_bytes("line1\r\nUS$5 @x\t".encode("utf-8"))
+        write_exact(img, f"-ExifIFD:UserComment#<={value_file}")
+        (folder / "film-metadata.ini").write_text(INI.replace("notes=trip", "notes=US$5 @home 100% #3"),
+                                                  encoding="utf-8")
+        tags = ["IFD0:Make", "IFD0:Model", "IPTC:Keywords", "XMP-dc:Subject", "ExifIFD:UserComment"]
+        before = {t: raw_value(img, t) for t in tags}
+        dump_before = self.dump(img)
+
+        result = self.inject(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("US$5 @home 100% #3", str(self.read_tags(img).get("EXIF:UserComment")))
+        self.assertTrue(fmi.backup_path_for(img, self.backups).is_file())
+
+        result = self.restore(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual({t: raw_value(img, t) for t in tags}, before)
+        self.assert_same_file(dump_before, img, "path and values with $ @ % # quotes")
+
+        result = self.restore(folder)  # nothing left, nothing taken for another program's edit
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn("changed after this tool wrote it", result.stdout + result.stderr)
+
+    def test_percent_in_temp_only_matters_for_value_files(self) -> None:
+        folder = self.tmp / "roll"
+        img = self.tiff_roll(folder)
+        self.inject(folder)
+        temp = self.tmp / "temp 100%"
+        temp.mkdir()
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "TEMP": str(temp), "TMP": str(temp)}
+        result = subprocess.run(
+            [sys.executable, str(fmi.__file__), str(folder), "--restore", "--backup-root", str(self.backups)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=env, timeout=300,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.read_tags(img).get("EXIF:Make"), "EPSON")
+
+
+def lossless_recompress(path: Path) -> None:
+    """Rewrite a TIFF with Deflate, keeping every page's pixels and the metadata."""
+    import tifffile
+    with tifffile.TiffFile(str(path)) as tif:
+        pages = [(p.asarray(), int(p.subfiletype)) for p in tif.pages]
+    new = path.with_name("recompressed.tif")
+    with tifffile.TiffWriter(str(new)) as writer:
+        for pixels, subfile in pages:
+            writer.write(pixels, photometric="minisblack", compression="zlib", subfiletype=subfile,
+                         metadata=None)
+    fmi.run_exiftool_with_args_file(["-overwrite_original", "-P", "-tagsFromFile", str(path),
+                                     "-all:all", "-unsafe", str(new)])
+    os.replace(new, path)
+
+
+@unittest.skipUnless(importlib.util.find_spec("tifffile") is not None, "tifffile not installed")
+class TestRecompressedTiff(RestoreTestCase):
+    """Fix pass 2, B2: after run 1, a lossless recompression and run 2, the
+    restore undid only run 2 (run 1's values stayed, "restored", exit 0) and
+    closed run 1 for good. A TIFF is now recognised by page 1's pixels."""
+
+    MANAGED = ["EXIF:Make", "EXIF:Model", "EXIF:ISO", "EXIF:LensModel", "EXIF:DateTimeOriginal",
+               "EXIF:UserComment", "IPTC:Keywords", "XMP:Subject"]
+
+    def check(self, steps: str) -> None:
+        folder = self.tmp / "roll"
+        img = self.tiff_roll(folder)
+        original = {t: self.read_tags(img).get(t) for t in self.MANAGED}
+        before_hash = self.read_tags(img).get("File:ImageDataHash")
+        run = 0
+        for step in steps:
+            if step == "r":
+                run += 1
+                ini = INI.replace("iso=200", f"iso={200 * run}").replace("Kodak Gold 200", f"Film {run}")
+                (folder / "film-metadata.ini").write_text(ini, encoding="utf-8")
+                result = self.inject(folder)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            else:
+                lossless_recompress(img)
+        self.assertNotEqual(self.read_tags(img).get("EXIF:Make"), original["EXIF:Make"])
+        result = self.restore(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual({t: self.read_tags(img).get(t) for t in self.MANAGED}, original)
+        del before_hash
+
+    def test_run_compress_run_restore(self) -> None:
+        self.check("rcr")
+
+    def test_run_compress_run_compress_run_restore(self) -> None:
+        self.check("rcrcr")
+
+    def test_swapped_tiffs_are_still_refused(self) -> None:
+        folder = self.tmp / "roll"
+        a = self.tiff_roll(folder, name="a.tif", seed=1)
+        b = self.tiff_roll(folder, name="b.tif", seed=2)
+        self.inject(folder)
+        lossless_recompress(a)
+        lossless_recompress(b)
+        a.rename(folder / "t.tif")
+        b.rename(a)
+        (folder / "t.tif").rename(b)
+        a_bytes, b_bytes = a.read_bytes(), b.read_bytes()
+        result = self.restore(folder)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((a.read_bytes(), b.read_bytes()), (a_bytes, b_bytes))
+
+
+class TestExifBlockOnEveryPage(RestoreTestCase):
+    """Fix pass 2, B3: ExifTool's JSON keeps one value per tag and group, so
+    a TIFF with an EXIF block on every page was backed up with one page's
+    value, and the restore wrote it into every page. Such a file is refused."""
+
+    def check(self, exif_per_page) -> None:
+        folder = self.tmp / "roll"
+        img = folder / "a.tif"
+        make_tiff_exif_per_page(img, exif_per_page)
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        before = img.read_bytes()
+        result = self.inject(folder, "--scanner-threshold", "2100-01-01")
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("EXIF block on 2 pages", output)
+        self.assertEqual(img.read_bytes(), before, "the file must not be changed")
+
+    def test_date_on_both_pages(self) -> None:
+        self.check([[(0x9003, 2, "2001:01:01 10:00:00")], [(0x9003, 2, "2001:01:02 10:00:00")]])
+
+    def test_only_unmanaged_tags_on_both_pages(self) -> None:
+        self.check([[(0xA001, 3, 1)], [(0xA001, 3, 1)]])
+
+
+class TestFixPass2Minors(RestoreTestCase):
+    def test_xmp_toolkit_that_is_not_utf8_blocks_the_image(self) -> None:  # m1
+        folder = self.tmp / "roll"
+        img = self.make_image(folder / "r.jpg")
+        write_exact(img, "-XMP-x:XMPToolkit=KKKKKKKK", "-XMP-dc:Subject=keep")
+        patch_bytes(img, b"KKKKKKKK", "Café Kit".encode("latin-1"))
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        before = img.read_bytes()
+        result = self.inject(folder)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("XMP-x:XMPToolkit", output)
+        self.assertEqual(img.read_bytes(), before)
+
+    def test_interrupted_run_with_a_cut_value_is_named(self) -> None:  # m3
+        folder = self.tmp / "roll"
+        img = self.tiff_roll(folder)
+        long_film = "F" * 80  # the IPTC keyword is cut to 64 bytes on write
+        (folder / "film-metadata.ini").write_text(f"film={long_film}\n", encoding="utf-8")
+        self.inject(folder)
+        backup = fmi.backup_path_for(img, self.backups)
+        data = json.loads(backup.read_text(encoding="utf-8"))
+        data["entries"][-1]["status"] = "pending"
+        del data["entries"][-1]["after"]
+        backup.write_text(json.dumps(data), encoding="utf-8")
+        result = self.restore(folder)
+        output = result.stdout + result.stderr
+        self.assertIn("IPTC:Keywords holds neither its value from before", output)
 
 
 class TestMenuBackupRoot(unittest.TestCase):

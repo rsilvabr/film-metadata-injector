@@ -16,11 +16,13 @@ import argparse
 import base64
 import contextlib
 import datetime
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,7 +30,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, List, NoReturn, Optional, Tuple
+from typing import Any, Callable, Dict, List, NoReturn, Optional, Tuple
 
 
 def _configure_stdio_encoding() -> None:
@@ -247,36 +249,22 @@ def to_exif_datetime(date_str: str) -> str:
 # ---------------------------------------------------------------------------
 # Utilities
 # ---------------------------------------------------------------------------
-def _cstr_escape(text: str) -> str:
-    """Escape text for an ExifTool argument-file line that starts with #[CSTR]."""
-    return (
-        text.replace("\\", "\\\\")
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-    )
-
-
-def run_exiftool_with_args_file(
-    args: List[str], timeout: int = 60, exact: bool = False
-) -> subprocess.CompletedProcess:
+def run_exiftool_with_args_file(args: List[str], timeout: int = 60) -> subprocess.CompletedProcess:
     """
     Run ExifTool with arguments passed via -@ file to avoid wildcard issues
     with special characters (brackets, Japanese chars, etc.) in paths.
     Based on jxl-photo bug #5 fix.
 
-    exact=True writes every line as an ExifTool C string ("#[CSTR]"), so a
-    value keeps its newlines, tabs and leading/trailing spaces byte for byte.
-    The restore needs this: a Frontier scan's blank date is 19 spaces and
-    colons, and a plain argument-file line loses some of those spaces.
+    Every argument is one plain line. ExifTool strips a line's leading white
+    space and its line end, and one space after "=" in `-TAG=value` (not after
+    `#^=`, which the restore uses), and keeps everything else as it is.
+    `#[CSTR]` lines are not used: ExifTool 13.59 leaves a backslash before
+    every $ and @ in them.
     """
     arg_file = ""
     try:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8") as f:
             for arg in args:
-                if exact:
-                    f.write("#[CSTR]" + _cstr_escape(str(arg)) + "\n")
-                    continue
                 # Sanitize newlines to prevent breaking ExifTool arg-file parsing
                 safe_arg = str(arg).replace("\n", " ").replace("\r", " ")
                 f.write(safe_arg + "\n")
@@ -922,6 +910,84 @@ def _check_value(key: str, value: Any) -> Any:
     raise SnapshotError(f"{key} has a value that is not plain text ({type(value).__name__})")
 
 
+def tiff_exif_block_count(path: Path) -> int:
+    """
+    How many IFDs of a TIFF's main chain point to an EXIF block (tag 34665).
+    Read from the file's own structure: ExifTool's JSON shows only one value
+    per tag and group, so it cannot tell. 0 for anything that is not a TIFF.
+    """
+    with open(path, "rb") as f:
+        head = f.read(16)
+        if head[:2] not in (b"II", b"MM"):
+            return 0
+        e = "<" if head[:2] == b"II" else ">"
+        magic = struct.unpack(e + "H", head[2:4])[0]
+        if magic == 42:
+            offset = struct.unpack(e + "I", head[4:8])[0]
+            count_fmt, entry_size, next_fmt, value_fmt = "H", 12, "I", "I"
+        elif magic == 43:  # BigTIFF
+            offset = struct.unpack(e + "Q", head[8:16])[0]
+            count_fmt, entry_size, next_fmt, value_fmt = "Q", 20, "Q", "Q"
+        else:
+            return 0
+        count_size = struct.calcsize(count_fmt)
+        seen, blocks = set(), 0
+        while offset and offset not in seen and len(seen) < 10000:
+            seen.add(offset)
+            f.seek(offset)
+            raw = f.read(count_size)
+            if len(raw) < count_size:
+                break
+            n = struct.unpack(e + count_fmt, raw)[0]
+            table = f.read(n * entry_size)
+            for i in range(min(n, len(table) // entry_size)):
+                tag = struct.unpack(e + "H", table[i * entry_size:i * entry_size + 2])[0]
+                if tag == 34665:
+                    blocks += 1
+                    break
+            raw = f.read(struct.calcsize(next_fmt))
+            if len(raw) < struct.calcsize(next_fmt):
+                break
+            offset = struct.unpack(e + next_fmt, raw)[0]
+        return blocks
+
+
+_pixel_hash_warned = False
+
+
+def tiff_pixel_hash(path: Path) -> str:
+    """
+    A hash of the decoded pixels of a TIFF's first page (with its shape and
+    sample type, little-endian), or "" if it cannot be computed. Unlike
+    ExifTool's ImageDataHash it survives a lossless recompression (e.g.
+    tiff-workflow compress: uncompressed/LZW -> Deflate), and it still tells
+    one photo from another. Needs tifffile and imagecodecs.
+    """
+    global _pixel_hash_warned
+    try:
+        import numpy
+        import tifffile
+    except ImportError:
+        if not _pixel_hash_warned:
+            logger.warning(
+                "tifffile/imagecodecs are not installed: a TIFF is recognised by ExifTool's "
+                "ImageDataHash only, so a TIFF recompressed after a run cannot be restored "
+                "(pip install tifffile imagecodecs)."
+            )
+            _pixel_hash_warned = True
+        return ""
+    try:
+        with tifffile.TiffFile(str(path)) as tif:
+            pixels = tif.pages[0].asarray()
+        pixels = numpy.ascontiguousarray(pixels.astype(pixels.dtype.newbyteorder("<"), copy=False))
+        digest = hashlib.sha256(f"{pixels.dtype.str}|{pixels.shape}|".encode("ascii"))
+        digest.update(memoryview(pixels).cast("B"))
+        return digest.hexdigest()
+    except Exception as exc:  # any decoder problem: no pixel identity for this file
+        logger.debug(f"No pixel hash for '{path}': {exc}")
+        return ""
+
+
 def read_tag_snapshot(
     image_path: Path, timeout: int = 60, with_hash: bool = False
 ) -> Optional[Dict[str, Any]]:
@@ -935,10 +1001,25 @@ def read_tag_snapshot(
     image-data hash is added under IMAGE_HASH_KEY.
 
     Returns None (and says why) if the file could not be read, or if a value
-    cannot be represented exactly (the same tag twice in one group, a
-    structure): such a file must not be written.
+    cannot be represented exactly: the same tag twice in one group (ExifTool's
+    JSON would keep only one of them, so it is read with family-4 copy
+    numbers to see it), a TIFF with an EXIF block on more than one page (the
+    injection would write into every one of them), a structure. Such a file
+    must not be written.
     """
-    args = ["-j", "-a", "-G1", "-n", "-b", "-api", "StructFormat=JSONQ"]
+    if Path(image_path).suffix.lower() in (".tif", ".tiff"):
+        try:
+            blocks = tiff_exif_block_count(Path(image_path))
+        except OSError as exc:
+            logger.error(f"Could not read '{image_path}': {exc}")
+            return None
+        if blocks > 1:
+            logger.error(
+                f"'{image_path}': it has an EXIF block on {blocks} pages; its tags cannot be "
+                "backed up and put back page by page, so it is not changed."
+            )
+            return None
+    args = ["-j", "-a", "-G1:4", "-n", "-b", "-api", "StructFormat=JSONQ"]
     if with_hash:
         args += ["-api", "RequestTags=ImageDataHash", "-ImageDataHash"]
     try:
@@ -953,7 +1034,16 @@ def read_tag_snapshot(
         image_hash = ""
         for key in [k for k in entry if k.endswith(":ImageDataHash")]:
             image_hash = str(entry.pop(key))
-        snapshot = {k: _check_value(k, v) for k, v in entry.items() if v is not None}
+        # Family 4 numbers every further copy of a tag name ("Copy1"...), across
+        # groups: IPTC:X and IPTC2:Copy1:X are two blocks, ExifIFD:X and
+        # ExifIFD:Copy1:X are the same tag twice in one group.
+        plain: Dict[str, Any] = {}
+        for key, value in entry.items():
+            short = re.sub(r"^([^:]+):Copy\d+:", r"\1:", key)
+            if short in plain:
+                raise SnapshotError(f"{short} occurs more than once in the file (on more than one page?)")
+            plain[short] = value
+        snapshot = {k: _check_value(k, v) for k, v in plain.items() if v is not None}
 
         ambiguous = [
             k for k, v in snapshot.items()
@@ -1049,7 +1139,10 @@ def _load_backup(path: Path) -> Optional[Dict[str, Any]]:
                 raise damaged
             if "intended" in entry and not _valid_tags(entry["intended"]):
                 raise damaged
-            if not isinstance(entry.get("image_hash", ""), str):
+            if not isinstance(entry.get("image_hash", ""), str) or not isinstance(entry.get("pixel_hash", ""), str):
+                raise damaged
+            unsure = entry.get("unsure", [])
+            if not isinstance(unsure, list) or not all(isinstance(t, str) for t in unsure):
                 raise damaged
         elif action == "restore":
             if not isinstance(entry.get("left", []), list):
@@ -1184,39 +1277,58 @@ def _block(tag: str) -> str:
     return "XMP-" if tag.startswith("XMP-") else ("IPTC:" if tag.startswith("IPTC:") else "EXIF")
 
 
-def _settle_pending(entry: Dict[str, Any], current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _settle_pending(
+    entry: Dict[str, Any], current: Dict[str, Any]
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """
     What an interrupted run (an entry still "pending") actually wrote, judged
     from the file now: a tag is the run's only if it holds the value the run
-    meant to write. A tag that holds something else was changed by another
-    program, and is not taken for the run's. Returns that run's "after", or
-    None if nothing of the run landed.
+    meant to write. Returns (after, unsure): that run's "after" (None if
+    nothing of the run shows), and the tags that hold neither their value
+    before the run nor the one it meant to write - ExifTool may have cut or
+    trimmed the run's value (an IPTC keyword over 64 bytes, trailing
+    spaces), or another program may have changed it. Those are never taken
+    for the run's, and the restore names them.
     """
     before = entry["before"]
     intended = entry.get("intended")
     if not isinstance(intended, dict):  # entries of the first 1.1.0-dev1 build
-        return None if current == before else dict(current)
+        return (None if current == before else dict(current)), []
     after = dict(before)
     landed_blocks = set()
+    unsure: List[str] = []
     for tag, value in intended.items():
-        if current.get(tag) == value and before.get(tag) != value:
+        if before.get(tag) == value:
+            continue
+        if current.get(tag) == value:
             if value is None:
                 after.pop(tag, None)
             else:
                 after[tag] = value
             landed_blocks.add(_block(tag))
+        elif current.get(tag) != before.get(tag):
+            unsure.append(tag)
     if not landed_blocks:
-        return None
+        return (dict(before) if unsure else None), unsure
     for side_tag, prefix in SIDE_EFFECT_TAGS.items():
         if prefix in landed_blocks:
             if current.get(side_tag) is None:
                 after.pop(side_tag, None)
             else:
                 after[side_tag] = current[side_tag]
-    return after
+    return after, unsure
 
 
-def _resolve_pending(record: Dict[str, Any], current: Dict[str, Any]) -> None:
+def _warn_unsure(img_name: str, tags: List[str]) -> None:
+    for tag in tags:
+        logger.warning(
+            f"{img_name}: after an interrupted run, {tag} holds neither its value from before "
+            "that run nor the one the run meant to write (ExifTool may have cut or trimmed it, "
+            "or another program changed it); left as it is."
+        )
+
+
+def _resolve_pending(record: Dict[str, Any], current: Dict[str, Any], img_name: str = "") -> None:
     """
     A run that was killed between writing its backup entry and recording its
     result leaves the entry "pending". ExifTool replaces a file in one step,
@@ -1225,13 +1337,16 @@ def _resolve_pending(record: Dict[str, Any], current: Dict[str, Any]) -> None:
     entries = record["entries"]
     if entries and entries[-1].get("action") == "inject" and entries[-1].get("status") == "pending":
         entry = entries[-1]
-        after = _settle_pending(entry, current)
+        after, unsure = _settle_pending(entry, current)
         if after is None:
             entries.pop()
         else:
             entry["after"] = after
             entry["status"] = "done"
             entry["note"] = "result recorded later: the run was interrupted before recording it"
+            if unsure:
+                entry["unsure"] = unsure
+                _warn_unsure(img_name, unsure)
 
 
 def check_backup_root(backup_root: Path, target: Path) -> Optional[str]:
@@ -1305,6 +1420,13 @@ def _backup_and_apply_locked(
         tag for tag, value in intended.items()
         if value != before.get(tag) and _is_binary(before.get(tag)) and tag not in BINARY_RESTORABLE
     ]
+    # A side-effect tag of a block the run rewrites changes with it, and must
+    # come back exactly too (e.g. an XMPToolkit that is not UTF-8 cannot).
+    changed_blocks = {_block(t) for t, v in intended.items() if v != before.get(t)}
+    blocked += [
+        side_tag for side_tag, prefix in SIDE_EFFECT_TAGS.items()
+        if prefix in changed_blocks and _is_binary(before.get(side_tag))
+    ]
     if blocked:
         logger.error(
             f"'{img_path.name}' was not changed: the original value of {', '.join(blocked)} is not "
@@ -1331,7 +1453,7 @@ def _backup_and_apply_locked(
             "entries": [],
         }
     else:
-        _resolve_pending(record, before)
+        _resolve_pending(record, before, img_path.name)
 
     entry: Dict[str, Any] = {
         "action": "inject",
@@ -1340,6 +1462,7 @@ def _backup_and_apply_locked(
         "time": _now(),
         "tool_version": __version__,
         "image_hash": image_hash,
+        "pixel_hash": tiff_pixel_hash(img_path) if img_path.suffix.lower() in (".tif", ".tiff") else "",
         "before": before,
         "intended": intended,
     }
@@ -1389,46 +1512,50 @@ _MISSING = object()
 def _plan_backup_restore(
     record: Dict[str, Any],
     current: Dict[str, Any],
-    current_hash: str,
-    check_image: bool,
-) -> Tuple[Dict[str, Any], List[str], List[str], Optional[str]]:
+    same_image: Callable[[Dict[str, Any]], Optional[bool]],
+) -> Tuple[Dict[str, Any], List[str], List[str], List[str], Optional[str]]:
     """
     What to write to undo the runs recorded in a format-2 backup.
 
-    Returns (targets, left, undone, refusal): targets maps a family-1 tag to
-    the value it must get back (None = delete it); left lists the tags
-    another program changed after this tool wrote them (not touched); undone
-    lists the run ids being undone; refusal says why the file must not be
-    touched at all (None if it may be).
+    Returns (targets, left, undone, unsure, refusal): targets maps a family-1
+    tag to the value it must get back (None = delete it); left lists the tags
+    left in place - another program changed them after this tool wrote them,
+    or an interrupted run left them uncertain (those are also in unsure);
+    undone lists the run ids being undone; refusal says why the file must not
+    be touched at all (None if it may be).
 
     For each tag the runs are walked from the newest back: as long as the tag
     holds what a run wrote, it goes back to what that run found. A tag that no
     longer holds what the last run wrote was changed by someone else and
     stays. A tag a previous restore left in place is still handled.
 
-    The image is identified by its image-data hash, which no metadata write
-    changes: if the newest run to undo was made on other image data (files
-    renamed onto each other's names, a file replaced or recompressed), the
-    file is refused; older runs made on other image data are not undone.
+    Every run to undo must have been made on this image (same_image: its
+    image-data hash, or for a TIFF the hash of page 1's pixels, which a
+    lossless recompression keeps). If any of them was not, nothing is undone
+    at all: the file is refused, so the way back to the original stays open.
     """
     entries = record["entries"]
     injects = [(i, e) for i, e in enumerate(entries) if e.get("action") == "inject"]
     restores = [(i, e) for i, e in enumerate(entries) if e.get("action") == "restore"]
     if not injects:
-        return {}, [], [], None
+        return {}, [], [], [], None
 
     settled: List[Tuple[int, Dict[str, Any]]] = []
+    unsure_by_run: Dict[int, List[str]] = {}
     for i, e in injects:
         if e.get("status") == "pending" or not isinstance(e.get("after"), dict):
-            after = _settle_pending(e, current)
+            after, unsure = _settle_pending(e, current)
             if after is None:
-                continue  # nothing of that interrupted run landed
-            e = dict(e, after=after)
+                continue  # nothing of that interrupted run shows
+            e = dict(e, after=after, unsure=unsure)
         settled.append((i, e))
+        if e.get("unsure"):
+            unsure_by_run[i] = list(e["unsure"])
 
     tags = set()
-    for _, e in settled:
+    for i, e in settled:
         tags |= {t for t in set(e["before"]) | set(e["after"]) if e["before"].get(t) != e["after"].get(t)}
+        tags |= set(unsure_by_run.get(i, []))
 
     def start_of(tag: str) -> int:
         start = 0
@@ -1439,48 +1566,49 @@ def _plan_backup_restore(
 
     starts = {tag: start_of(tag) for tag in tags}
     needed = [(i, e) for i, e in settled if any(
-        i >= starts[t] and e["before"].get(t) != e["after"].get(t) for t in tags)]
+        i >= starts[t] and (e["before"].get(t) != e["after"].get(t) or t in unsure_by_run.get(i, []))
+        for t in tags)]
     if not needed:
-        return {}, [], [], None
+        return {}, [], [], [], None
 
-    cutoff = 0
-    if check_image and current_hash:
-        newest_hash = needed[-1][1].get("image_hash")
-        if newest_hash and newest_hash != current_hash:
-            return {}, [], [], (
-                "its image data differ from the image the last run wrote (files renamed onto "
-                "each other's names, a file replaced, or a TIFF recompressed since?)"
-            )
-        for i, e in reversed(needed):
-            h = e.get("image_hash")
-            if h and h != current_hash:
-                cutoff = i + 1
-                break
+    others = [e for _, e in needed if same_image(e) is False]
+    if others:
+        when = ", ".join(e.get("time", "?") for e in others)
+        return {}, [], [], [], (
+            f"{len(others)} of the {len(needed)} run(s) to undo ({when}) were made on other "
+            "image data (files renamed onto each other's names, or a file replaced?)"
+        )
 
     targets: Dict[str, Any] = {}
     left: List[str] = []
+    unsure_left: List[str] = []
     undone: List[str] = []
     for tag in sorted(tags):
-        runs = [e for i, e in settled if i >= max(starts[tag], cutoff)]
-        if not any(e["before"].get(tag) != e["after"].get(tag) for e in runs):
+        runs = [(i, e) for i, e in settled if i >= starts[tag]]
+        uncertain = any(tag in unsure_by_run.get(i, []) for i, _ in runs)
+        if not uncertain and not any(e["before"].get(tag) != e["after"].get(tag) for _, e in runs):
             continue
         value = current.get(tag)
         target: Any = _MISSING
-        for e in reversed(runs):
+        hit_unsure = False
+        for i, e in reversed(runs):
+            if tag in unsure_by_run.get(i, []):
+                # An interrupted run left this tag uncertain: the way back
+                # stops here (later runs are still undone).
+                hit_unsure = True
+                break
             if e["after"].get(tag) != value:
                 break
             value = e["before"].get(tag)
             target = value
             undone.append(e.get("run_id") or e.get("time", ""))
+        if hit_unsure:
+            unsure_left.append(tag)
         if target is _MISSING:
             left.append(tag)
         elif target != current.get(tag):
             targets[tag] = target
-    if cutoff:
-        logger.warning(
-            "Older runs in this backup were made on other image data; they are not undone."
-        )
-    return targets, left, sorted(set(undone)), None
+    return targets, left, sorted(set(undone)), unsure_left, None
 
 
 def _plan_legacy_restore(
@@ -1523,26 +1651,32 @@ def _plan_legacy_restore(
     return targets
 
 
+def _needs_value_file(text: str) -> bool:
+    """A text that a plain argument-file line cannot carry (ExifTool strips line ends)."""
+    return any(ch in text for ch in "\r\n\x00")
+
+
 def _restore_args(
     img_path: Path,
     targets: Dict[str, Tuple[Any, bool]],
     current: Dict[str, Any],
-    workdir: Path,
+    value_file: Callable[[bytes], Path],
 ) -> List[str]:
     """
     ExifTool arguments for a restore: only the target tags, in their own
-    groups, -P. Text goes on the line itself (an exact C string); a binary
-    value goes through a file in workdir (`-TAG#<=file`).
+    groups, -P. Every line is a plain argument-file line: with `#^=` ExifTool
+    keeps the value as it is ($, @, %, #, quotes, backslashes, leading and
+    trailing spaces). A `#[CSTR]` line is never used: ExifTool 13.59 leaves a
+    backslash before every $ and @ there. A value with a line break or a NUL,
+    and a binary value, go through a value file (`-TAG#<=file`, its bytes).
     """
     args = ["-P", "-overwrite_original"]
-    counter = [0]
 
     def add(tag: str, item: Any, raw: bool) -> None:
         if isinstance(item, dict):
-            counter[0] += 1
-            data_file = workdir / f"v{counter[0]}.bin"
-            data_file.write_bytes(base64.b64decode(item["base64"]))
-            args.append(f"-{tag}#<={data_file}")
+            args.append(f"-{tag}#<={value_file(base64.b64decode(item['base64']))}")
+        elif _needs_value_file(item):
+            args.append(f"-{tag}{'#' if raw else ''}<={value_file(item.encode('utf-8'))}")
         else:
             # "^=" writes an empty string instead of deleting; "#" skips print
             # conversion for values that were read raw (-n).
@@ -1560,9 +1694,7 @@ def _restore_args(
     # ExifTool changes the side-effect tags by itself whenever it rewrites
     # their block. Hold each one at its current value, so a restore does not
     # change a tag it is not restoring.
-    for side_tag, prefix in SIDE_EFFECT_TAGS.items():
-        if side_tag in targets or not any(t.startswith(prefix) for t in targets):
-            continue
+    for side_tag in _held_side_tags(targets):
         value = current.get(side_tag)
         if value is None:
             args.append(f"-{side_tag}=")
@@ -1573,8 +1705,18 @@ def _restore_args(
         # An IPTC keyword over 64 bytes (written by another program) is cut
         # without -m; with it, it goes back whole.
         args.insert(0, "-m")
-    args.append(str(img_path))
+    # A plain line keeps the path exactly; absolute, so a name starting with
+    # "-" is not taken for an option.
+    args.append(os.path.abspath(str(img_path)))
     return args
+
+
+def _held_side_tags(targets: Dict[str, Any]) -> List[str]:
+    """Side-effect tags of a block the restore rewrites, that it does not restore itself."""
+    return [
+        side_tag for side_tag, prefix in SIDE_EFFECT_TAGS.items()
+        if side_tag not in targets and any(t.startswith(prefix) for t in targets)
+    ]
 
 
 def restore_image(
@@ -1582,7 +1724,6 @@ def restore_image(
     backup_file: Optional[Path],
     legacy_file: Optional[Path],
     timeout: int = 60,
-    check_image: bool = True,
 ) -> str:
     """
     Put back the managed tags of one image. Returns "restored", "unchanged"
@@ -1591,7 +1732,7 @@ def restore_image(
     lock_file = backup_file or backup_path_for(img_path, Path(tempfile.gettempdir()) / "fmi-locks")
     try:
         with _image_lock(lock_file):
-            return _restore_image_locked(img_path, backup_file, legacy_file, timeout, check_image)
+            return _restore_image_locked(img_path, backup_file, legacy_file, timeout)
     except BackupBusy as exc:
         logger.error(f"'{img_path.name}' was not restored: {exc}.")
         return "failed"
@@ -1605,7 +1746,6 @@ def _restore_image_locked(
     backup_file: Optional[Path],
     legacy_file: Optional[Path],
     timeout: int,
-    check_image: bool,
 ) -> str:
     record: Optional[Dict[str, Any]] = None
     if backup_file is not None:
@@ -1630,22 +1770,38 @@ def _restore_image_locked(
     if current is None:
         return "failed"
     current_hash = current.pop(IMAGE_HASH_KEY, "")
+    is_tiff = img_path.suffix.lower() in (".tif", ".tiff")
+    pixel_cache: List[str] = []
+
+    def same_image(entry: Dict[str, Any]) -> Optional[bool]:
+        """Was this run made on this image? None if the backup cannot tell."""
+        run_hash, run_pixels = entry.get("image_hash") or "", entry.get("pixel_hash") or ""
+        if run_hash and current_hash and run_hash == current_hash:
+            return True
+        if run_pixels and is_tiff:
+            if not pixel_cache:
+                pixel_cache.append(tiff_pixel_hash(img_path))
+            if pixel_cache[0]:
+                return run_pixels == pixel_cache[0]
+        if run_hash and current_hash:
+            return False
+        return None
 
     targets: Dict[str, Tuple[Any, bool]] = {}
     left: List[str] = []
     undone: List[str] = []
     if record is not None:
-        planned, left, undone, refusal = _plan_backup_restore(record, current, current_hash, check_image)
+        planned, left, undone, unsure, refusal = _plan_backup_restore(record, current, same_image)
         if refusal:
             logger.error(
-                f"'{img_path}' was not restored: {refusal}. Its backup may belong to another "
-                "image. If you know it is the same image (e.g. only recompressed), run the "
-                "restore again with --skip-image-check."
+                f"'{img_path}' was not restored: {refusal}. The file and its backup are left "
+                "as they are."
             )
             return "failed"
         targets.update({tag: (value, True) for tag, value in planned.items()})
+        _warn_unsure(img_path.name, unsure)
         for tag in left:
-            if tag in SIDE_EFFECT_TAGS:
+            if tag in SIDE_EFFECT_TAGS or tag in unsure:
                 continue
             wrote = next(
                 (e.get("after", {}).get(tag) for e in reversed(record["entries"])
@@ -1708,14 +1864,27 @@ def _restore_image_locked(
         record_restore(current)
         return "unchanged"
 
-    workdir = Path(tempfile.mkdtemp(prefix="fmi-restore-"))
+    workdir: List[Path] = []
+
+    def value_file(data: bytes) -> Path:
+        # ExifTool reads `-TAG<=file` names with %-codes, so the folder of the
+        # value files must have no "%" in its path.
+        if not workdir:
+            bases = [Path(tempfile.gettempdir())] + ([backup_file.parent] if backup_file else [])
+            base = next((b for b in bases if "%" not in str(b)), None)
+            if base is None:
+                raise OSError("no folder without '%' in its path for the value files "
+                              "(the temp folder and the backup folder both have one)")
+            workdir.append(Path(tempfile.mkdtemp(prefix="fmi-restore-", dir=str(base))))
+        path = workdir[0] / f"v{len(list(workdir[0].iterdir())) + 1}.bin"
+        path.write_bytes(data)
+        return path
+
+    held_now = {t: current.get(t) for t in _held_side_tags(targets)}
     try:
-        if "%" in str(workdir):
-            logger.error(f"Restore of '{img_path}' needs a temp folder without '%' in its path: {workdir}")
-            return "failed"
-        args = _restore_args(img_path, targets, current, workdir)
+        args = _restore_args(img_path, targets, current, value_file)
         mtime_ns = img_path.stat().st_mtime_ns
-        run_exiftool_with_args_file(args, timeout=timeout, exact=True)
+        run_exiftool_with_args_file(args, timeout=timeout)
         keep_mtime(img_path, mtime_ns)
     except subprocess.CalledProcessError as exc:
         detail = ((exc.stderr or "") + (exc.stdout or "")).strip() or str(exc)
@@ -1728,7 +1897,8 @@ def _restore_image_locked(
         logger.error(f"Restore failed for '{img_path}': {exc}")
         return "failed"
     finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+        for folder in workdir:
+            shutil.rmtree(folder, ignore_errors=True)
 
     after = read_tag_snapshot(img_path, timeout)
     if after is None:
@@ -1738,8 +1908,11 @@ def _restore_image_locked(
     # print-converted, so only their binary values are compared.
     wrong = [
         tag for tag, (value, raw) in targets.items()
-        if tag not in SIDE_EFFECT_TAGS and (raw or _is_binary(value)) and after.get(tag) != value
+        if (raw or _is_binary(value)) and after.get(tag) != value
     ]
+    # The side-effect tags held at their value must not have moved either.
+    wrong += [tag for tag, value in held_now.items() if after.get(tag) != value]
+    targets.update({tag: (value, True) for tag, value in held_now.items() if tag not in targets})
     if wrong:
         logger.error(
             f"Restore of '{img_path.name}' did not give back the exact value of: {', '.join(wrong)} "
@@ -1783,7 +1956,6 @@ def restore_folder(
     folder: Path,
     backup_root: Path,
     timeout: int = 60,
-    check_image: bool = True,
     warn_missing: bool = True,
 ) -> Tuple[int, int, int]:
     """
@@ -1819,9 +1991,7 @@ def restore_folder(
             )
             legacy_noted = True
         try:
-            status = restore_image(
-                img, v2 if has_v2 else None, v1 if has_v1 else None, timeout, check_image
-            )
+            status = restore_image(img, v2 if has_v2 else None, v1 if has_v1 else None, timeout)
         except Exception as exc:  # one bad file must not stop the folder
             logger.exception(f"Unexpected error restoring {img}: {exc}")
             status = "failed"
@@ -2179,13 +2349,6 @@ def parse_cli_args() -> argparse.Namespace:
              "later by other programs are left as they are.",
     )
     parser.add_argument(
-        "--skip-image-check",
-        action="store_true",
-        help="With --restore: do not check that each file still holds the image data its "
-             "backup was made from. Only for files you know were recompressed after the run "
-             "(not renamed onto each other's names).",
-    )
-    parser.add_argument(
         "--backup-root",
         type=Path,
         default=DEFAULT_BACKUP_ROOT,
@@ -2287,8 +2450,7 @@ def main() -> None:
                 images = []
             timeout = _compute_timeout(images, args.timeout)
             restored, failed, found = restore_folder(
-                folder, backup_root, timeout, check_image=not args.skip_image_check,
-                warn_missing=not args.recursive,
+                folder, backup_root, timeout, warn_missing=not args.recursive,
             )
             total_restored += restored
             total_failed += failed
