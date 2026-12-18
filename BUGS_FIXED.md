@@ -672,3 +672,49 @@ Files processed by older script versions could carry an incorrect `XMP-exif:Date
 | #49 | LOW | Added `--cleanup-xmp-dtd` flag for legacy cleanup |
 
 **Note on Bug #4:** The semantic change from "invalid date = garbage" to "invalid date = unknown" prevents accidental overwrites of real dates in non-standard formats. A warning is now logged when this happens, so users know the date was skipped intentionally.
+
+---
+
+## v1.1.0-dev1 — Audit of 2026-12-18, round 1: restore and backup
+
+An audit before the first run on the real photo library (26,526 scans) found that the only "undo" of the tool damaged files. This round fixes the restore, the backup and the file dates. Regression tests: `tests/test_restore_backup.py` (each fails on v1.0.0 where the behaviour changed).
+
+### Bug B1: `--restore` damaged multi-page TIFFs and undid other programs' edits
+**Severity:** CRITICAL
+**Location:** `_backup_single_image()`, `restore_from_backup()` (both replaced)
+
+**What it did:**
+1. The backup was a full `exiftool -j -G -b -a` dump. JSON cannot hold the same key twice, so for a multi-page TIFF it kept one `SubfileType` — the one of the **last** page — and the restore wrote it into the main image. A SilverFast scan came back with its main image flagged "Reduced-resolution image" or "Transparency mask"; jxl-photo then saved it as `a_thumbnail.jxl` (or left it out with `--thumbnail-mode exclude`).
+2. The restore re-imported **every** tag of the dump, not just the managed ones. Edits made after the run by Lightroom or anything else (develop settings, keywords) were undone, and the file did not come back as it was: `XMP-exif:Saturation/Sharpness` appeared, `IFD0:Compression` was added to JPEGs, `IPTC:DigitalCreationTime` changed.
+3. The backup was taken before the write and the restore rewrote every file that had one, so it also damaged files the run had failed to change.
+4. A failed restore printed a bare "returned non-zero exit status 1" and the program exited 0.
+
+**Cause:** the restore was an import of a whole-file dump keyed by family-0 group names, which merge every page and every location of a tag.
+
+**Fix:**
+- The backup holds only the managed tags, read with `-a -G1` (so `IFD0:Make` and `IFD1:Make` are separate), raw (`-n`) and as exact text, plus the tags ExifTool changes by itself when it writes (`XMPToolkit`, IPTC record versions).
+- Each run records the tags before and after its write. The restore writes back only the tags a run changed, each into its own group, and only if the tag still holds what the run wrote. A managed tag another program changed later is left as it is, with a warning. A file whose tags already match is not rewritten; a run that did not change the file leaves no backup entry, so the file is never touched by a restore.
+- The restore writes through ExifTool C-string argument lines (`#[CSTR]`), so values with leading/trailing spaces come back byte for byte (the Frontier's blank date is 19 spaces and colons). When it rewrites XMP or IPTC it holds `XMPToolkit` and the IPTC record versions at their current values, so ExifTool does not stamp them.
+- A failed restore prints ExifTool's message and the program exits 1. A restore is checked by reading the tags back.
+
+On copies of 17 real scans (Frontier and Noritsu JPEGs, SilverFast TIFFs with 2 and 3 pages, one of 254 MB), inject + restore now gives back the same `exiftool -a -G1 -s -n` dump, image data hash, pixels of every page and modified date in all of them (v1.0.0: 0 of 16; 2 of 16 leaving the date aside). Only ExifTool's own layout pointers (`StripOffsets`, `ThumbnailOffset`) move.
+
+### Bug M14: backups inside the roll folder, large, never refreshed
+**Severity:** MEDIUM
+**Location:** `BACKUP_DIR_NAME`, `ensure_backup()` (replaced)
+
+**What it did:** the backup was a hidden folder inside every roll folder of the photo library, holding a full metadata dump per image (4–13 MB for multi-page TIFFs).
+
+**Fix (and the owner's decision on question 4 of the audit):** one small JSON per image (about 1 KB), in **one folder outside the photo library**, mirroring the image's path: `<backup root>\D\2017\roll\a.jpg.fmi-backup.json`. The root is `--backup-root` (default: `film-metadata-injector-backups` in the user's folder; the menu asks for it and remembers it). A root inside the folder being processed is refused. A backup is never overwritten: each run appends an entry, so the first entry is the true original; a damaged backup stops that image instead of being replaced. Each image is backed up right before its own write, and the backup is written atomically. `--restore` still reads old in-folder `.film-metadata-injector-backup/` folders (managed tags only).
+
+### Bug M1: every write set the file's modified date to "now"
+**Severity:** MEDIUM
+**Location:** `apply_exif_commands()`
+
+**What it did:** ExifTool rewrote the file without `-P`, so the modified date of every scan became the date of the run, and the restore did not give it back. For 18,282 scans of the library it is the only record of when they were scanned.
+
+**Fix:** writes and restores use `-P`, and the script then sets the modified date back to the exact nanosecond (ExifTool keeps it only to about a microsecond). The backup also records the original date and size.
+
+### Also in this round
+- `__version__` and `--version`; the version is logged at the start of each run and stored in every backup entry.
+- Menu: the restore screen no longer says "merge-overwrite"; it explains what the restore does. The run and restore wizards ask for the backup folder; the settings menu keeps it.
