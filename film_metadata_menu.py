@@ -51,6 +51,9 @@ class MenuConfig:
     default_workers: int = 4
     default_threshold: str = "2015-01-01"
     default_dedup: str = "normalize"
+    # Where the injector keeps its backups (outside the photo library).
+    # None = the injector's default, under the user's profile.
+    backup_root: Optional[str] = None
 
     last_path: Optional[str] = None
     last_recursive: Optional[bool] = None
@@ -107,6 +110,28 @@ class ConfigManager:
             if k.startswith("last_") and k in MenuConfig.__dataclass_fields__:
                 setattr(self.config, k, v)
         self.save()
+
+
+def backup_root_of(cfg: "ConfigManager") -> str:
+    if cfg.config.backup_root:
+        return cfg.config.backup_root
+    if FMI_AVAILABLE:
+        return str(fmi.DEFAULT_BACKUP_ROOT)
+    return str(Path.home() / "film-metadata-injector-backups")
+
+
+def ask_backup_root(cfg: "ConfigManager", folder: Path) -> str:
+    """Ask for the backup folder; it must be outside the folder being processed."""
+    while True:
+        value = ask("Backup folder (outside the photo library; Enter keeps it)", backup_root_of(cfg))
+        root = Path(value).expanduser()
+        if FMI_AVAILABLE and fmi.is_within(root, folder):
+            console.print("[red]That is inside the photo folder. Backups must live outside it.[/red]")
+            continue
+        if value != backup_root_of(cfg):
+            cfg.config.backup_root = value
+            cfg.save()
+        return value
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +238,8 @@ def build_args(params: Dict[str, Any], apply: bool) -> List[str]:
         args += ["--timeout", str(params["timeout"])]
     if params.get("cleanup"):
         args.append("--cleanup-xmp-dtd")
+    if params.get("backup_root"):
+        args += ["--backup-root", str(params["backup_root"])]
     return args
 
 
@@ -287,11 +314,12 @@ def wizard_new_run(cfg: ConfigManager, preset: Optional[Dict[str, Any]] = None) 
     timeout = int(timeout_raw) if timeout_raw.isdigit() and int(timeout_raw) > 0 else None
     cleanup = ask_yes_no("Cleanup legacy XMP DateTimeDigitized?",
                          src.get("last_cleanup") or False)
+    backup_root = ask_backup_root(cfg, folder)
 
     params: Dict[str, Any] = {
         "path": folder, "recursive": recursive, "workers": workers,
         "threshold": threshold, "dedup": dedup, "timeout": timeout,
-        "cleanup": cleanup,
+        "cleanup": cleanup, "backup_root": backup_root,
     }
 
     console.print(Panel("Step 3/4 - Summary", box=box.ROUNDED))
@@ -306,6 +334,7 @@ def wizard_new_run(cfg: ConfigManager, preset: Optional[Dict[str, Any]] = None) 
         ("Dedup mode", dedup),
         ("Timeout", f"{timeout}s" if timeout else "auto (60s + 1s/MB)"),
         ("Cleanup XMP DTD", "yes" if cleanup else "no"),
+        ("Backups", backup_root),
     ]:
         table.add_row(label, value)
     console.print(table)
@@ -323,6 +352,8 @@ def wizard_new_run(cfg: ConfigManager, preset: Optional[Dict[str, Any]] = None) 
         return
 
     console.print()
+    console.print(f"[dim]Before each file is written, its original tags are saved under {backup_root} "
+                  "(file dates are kept).[/dim]")
     if ask_yes_no("Apply these changes now? (backup is automatic)", False):
         console.print("[bold]Type YES to confirm writing EXIF:[/bold] ", end="")
         if console.input().strip() == "YES":
@@ -331,7 +362,7 @@ def wizard_new_run(cfg: ConfigManager, preset: Optional[Dict[str, Any]] = None) 
                 console.print("[green]Done.[/green]")
             else:
                 console.print(f"[red]Apply finished with failures (exit {rc}). "
-                              "Check the log above; backups are in .film-metadata-injector-backup/.[/red]")
+                              f"Check the log above; backups are under {backup_root}.[/red]")
         else:
             console.print("[yellow]Apply cancelled.[/yellow]")
 
@@ -465,8 +496,14 @@ def wizard_create_metadata(folder: Optional[Path] = None) -> None:
 # Wizard: Restore
 # ---------------------------------------------------------------------------
 def wizard_restore(cfg: ConfigManager) -> None:
-    console.print(Panel("Restore EXIF from .film-metadata-injector-backup/", box=box.ROUNDED))
-    console.print("[dim]Restore is a merge-overwrite, not a full rollback.[/dim]")
+    console.print(Panel("Restore from backup", box=box.ROUNDED))
+    console.print(
+        "[dim]Puts back the tags this tool changed, as they were before its first run, in the "
+        "page/group they were in. Nothing else in the file is touched, and the file date is "
+        "kept. A tag another program changed since is left as it is and listed. Files the "
+        "tool never changed are not touched. Old .film-metadata-injector-backup/ folders "
+        "are read too.[/dim]"
+    )
     while True:
         folder = Path(ask("Folder to restore", cfg.config.last_path or "")).expanduser()
         if folder.is_dir():
@@ -474,13 +511,14 @@ def wizard_restore(cfg: ConfigManager) -> None:
         console.print("[red]Folder not found. Try again.[/red]")
 
     recursive = ask_yes_no("Restore recursively?", False)
+    backup_root = ask_backup_root(cfg, folder)
     console.print("[bold]Type YES to confirm restore:[/bold] ", end="")
     if console.input().strip() != "YES":
         console.print("[yellow]Cancelled.[/yellow]")
         pause()
         return
 
-    args = [str(folder), "--restore"]
+    args = [str(folder), "--restore", "--backup-root", backup_root]
     if recursive:
         args.append("--recursive")
     cmd = [sys.executable, str(INJECTOR)] + args
@@ -501,7 +539,8 @@ def menu_settings(cfg: ConfigManager) -> None:
             f"  1  Default workers          [{c.default_workers}]\n"
             f"  2  Default threshold        [{c.default_threshold}]\n"
             f"  3  Default dedup mode       [{c.default_dedup}]\n"
-            f"  4  Reset all settings\n"
+            f"  4  Backup folder            [{backup_root_of(cfg)}]\n"
+            f"  5  Reset all settings\n"
             f"  0  Back\n"
             f"[dim]Config file: {cfg.config_path}[/dim]",
             title="Default Settings", box=box.ROUNDED))
@@ -520,6 +559,10 @@ def menu_settings(cfg: ConfigManager) -> None:
             c.default_dedup = ask_choice("Default dedup mode", ["normalize", "preserve"], c.default_dedup)
             cfg.save()
         elif choice == "4":
+            value = ask("Backup folder (outside the photo library)", backup_root_of(cfg))
+            c.backup_root = str(Path(value).expanduser()) if value else None
+            cfg.save()
+        elif choice == "5":
             if ask_yes_no("Reset ALL settings and presets?", False):
                 cfg.config = MenuConfig()
                 cfg.save()

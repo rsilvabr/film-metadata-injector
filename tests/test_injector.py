@@ -88,6 +88,10 @@ class InjectorTestCase(unittest.TestCase):
 
     def run_injector(self, *args: str, encoding: str = "utf-8") -> subprocess.CompletedProcess:
         env = {**os.environ, "PYTHONIOENCODING": encoding}
+        if ("--apply" in args or "--restore" in args) and "--backup-root" not in args:
+            # Keep the backups inside this test's temp folder, never in the
+            # user's real backup folder.
+            args = (*args, "--backup-root", str(self.tmp / "backups"))
         return subprocess.run(
             [sys.executable, str(INJECTOR), *args],
             capture_output=True, text=True, encoding="utf-8", errors="replace",

@@ -80,19 +80,28 @@ else:
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
+__version__ = "1.1.0-dev1"
+
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".tif", ".tiff"}
 METADATA_FILENAMES = ["film-metadata.yaml", "film-metadata.yml", "film-metadata.ini"]
-BACKUP_DIR_NAME = ".film-metadata-injector-backup"
 DEFAULT_SCANNER_THRESHOLD = "2015-01-01"
 
-# Every tag this script is allowed to write, mapped from the key it has in the
-# backup JSON (produced by `exiftool -j -G`, i.e. family-0 group names) to the
-# ExifTool argument that DELETES it.
-#
-# --restore uses this to turn a merge into a real rollback: a managed tag that
-# is absent from the backup did not exist before we ran, so restoring means
-# removing it. Tags outside this dict are never deleted - if another tool wrote
-# them, they are none of our business.
+# Backups (format 2, since 1.1.0): one small JSON per image, holding only the
+# tags this script manages, stored OUTSIDE the photo library under a single
+# root that mirrors the image's path:
+#   <backup root>\D\2017\170401_Film4\05000001.jpg.fmi-backup.json
+BACKUP_SUFFIX = ".fmi-backup.json"
+BACKUP_FORMAT = "film-metadata-injector-backup"
+BACKUP_FORMAT_VERSION = 2
+DEFAULT_BACKUP_ROOT = Path.home() / "film-metadata-injector-backups"
+
+# Format 1 (v1.0.0): a full metadata dump per image inside the roll folder.
+# No longer written; --restore still reads it.
+BACKUP_DIR_NAME = ".film-metadata-injector-backup"
+
+# Every tag this script is allowed to write ("managed tags"), by family-0 name
+# (the key it has in `exiftool -j -G` output), with the ExifTool argument that
+# deletes it. The backup and the restore work on these tags only.
 MANAGED_TAGS: Dict[str, str] = {
     "EXIF:Make": "-EXIF:Make=",
     "EXIF:Model": "-EXIF:Model=",
@@ -104,6 +113,57 @@ MANAGED_TAGS: Dict[str, str] = {
     "IPTC:Keywords": "-IPTC:Keywords=",
     "XMP:Subject": "-XMP-dc:Subject=",
     "XMP:DateTimeDigitized": "-XMP-exif:DateTimeDigitized=",
+}
+
+# What the backup and the restore read: the managed tags in every group they
+# occur in (`-a -G1`, so IFD0:Make and IFD1:Make are separate entries), plus
+# the tags ExifTool changes on its own when it writes XMP or IPTC.
+SNAPSHOT_READ_ARGS: List[str] = [
+    "-EXIF:Make",
+    "-EXIF:Model",
+    "-EXIF:ISO",
+    "-EXIF:LensModel",
+    "-EXIF:DateTimeOriginal",
+    "-EXIF:CreateDate",
+    "-EXIF:UserComment",
+    "-IPTC:Keywords",
+    "-XMP-dc:Subject",
+    "-XMP-exif:DateTimeDigitized",
+    "-XMP-x:XMPToolkit",
+    "-IPTC:ApplicationRecordVersion",
+    "-IPTC:EnvelopeRecordVersion",
+]
+
+# The side-effect tags above (family-1 name -> the block they belong to).
+# ExifTool sets them by itself when it rewrites XMP or IPTC: XMPToolkit gets
+# its own name, and the IPTC record versions are added when missing. They are
+# put back together with a managed tag of their block, are held at their
+# current value when the restore rewrites that block, and a later change to
+# them is not worth a warning.
+SIDE_EFFECT_TAGS: Dict[str, str] = {
+    "XMP-x:XMPToolkit": "XMP-",
+    "IPTC:ApplicationRecordVersion": "IPTC:",
+    "IPTC:EnvelopeRecordVersion": "IPTC:",
+}
+
+# Where the v1.0.0 injection wrote each managed tag (family-0 key in the old
+# backup -> family-1 tag in the file). Used only to read old backups.
+LEGACY_TO_FAMILY1: Dict[str, str] = {
+    "EXIF:Make": "IFD0:Make",
+    "EXIF:Model": "IFD0:Model",
+    "EXIF:ISO": "ExifIFD:ISO",
+    "EXIF:LensModel": "ExifIFD:LensModel",
+    "EXIF:DateTimeOriginal": "ExifIFD:DateTimeOriginal",
+    "EXIF:CreateDate": "ExifIFD:CreateDate",
+    "EXIF:UserComment": "ExifIFD:UserComment",
+    "IPTC:Keywords": "IPTC:Keywords",
+    "XMP:Subject": "XMP-dc:Subject",
+    "XMP:DateTimeDigitized": "XMP-exif:DateTimeDigitized",
+}
+LEGACY_SIDE_EFFECTS: Dict[str, str] = {
+    "XMP:XMPToolkit": "XMP-x:XMPToolkit",
+    "IPTC:ApplicationRecordVersion": "IPTC:ApplicationRecordVersion",
+    "IPTC:EnvelopeRecordVersion": "IPTC:EnvelopeRecordVersion",
 }
 
 # Accepts YAML (YYYY-MM-DD) and EXIF formats with optional time/subsec/timezone
@@ -183,16 +243,36 @@ def to_exif_datetime(date_str: str) -> str:
 # ---------------------------------------------------------------------------
 # Utilities
 # ---------------------------------------------------------------------------
-def run_exiftool_with_args_file(args: List[str], timeout: int = 60) -> subprocess.CompletedProcess:
+def _cstr_escape(text: str) -> str:
+    """Escape text for an ExifTool argument-file line that starts with #[CSTR]."""
+    return (
+        text.replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+
+
+def run_exiftool_with_args_file(
+    args: List[str], timeout: int = 60, exact: bool = False
+) -> subprocess.CompletedProcess:
     """
     Run ExifTool with arguments passed via -@ file to avoid wildcard issues
     with special characters (brackets, Japanese chars, etc.) in paths.
     Based on jxl-photo bug #5 fix.
+
+    exact=True writes every line as an ExifTool C string ("#[CSTR]"), so a
+    value keeps its newlines, tabs and leading/trailing spaces byte for byte.
+    The restore needs this: a Frontier scan's blank date is 19 spaces and
+    colons, and a plain argument-file line loses some of those spaces.
     """
     arg_file = ""
     try:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8") as f:
             for arg in args:
+                if exact:
+                    f.write("#[CSTR]" + _cstr_escape(str(arg)) + "\n")
+                    continue
                 # Sanitize newlines to prevent breaking ExifTool arg-file parsing
                 safe_arg = str(arg).replace("\n", " ").replace("\r", " ")
                 f.write(safe_arg + "\n")
@@ -704,171 +784,550 @@ def _compute_timeout(image_paths: List[Path], override: Optional[int] = None) ->
     return 60 + max(0, max_bytes // (1024 * 1024))
 
 
-def _backup_single_image(img_path: Path, backup_dir: Path, timeout: int = 60) -> Optional[Path]:
-    """Backup a single image. Returns img_path on success, None on failure."""
-    dest = backup_dir / f"{img_path.name}.exif-backup.json"
-    if dest.exists():
+class BackupError(Exception):
+    """A backup could not be read or written; the image it belongs to must not be touched."""
+
+
+def _now() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def backup_path_for(image_path: Path, backup_root: Path) -> Path:
+    """
+    Where the backup of one image lives: the image's absolute path mirrored
+    under the backup root. The drive letter becomes a folder (D:\\2017\\a.jpg ->
+    <root>\\D\\2017\\a.jpg.fmi-backup.json); a UNC path goes under UNC\\server\\share.
+    """
+    absolute = os.path.abspath(str(image_path))
+    drive, rest = os.path.splitdrive(absolute)
+    head: List[str] = []
+    if drive.startswith(("\\\\", "//")):
+        head = ["UNC"] + [p for p in re.split(r"[\\/]+", drive) if p]
+    elif drive:
+        head = [drive.rstrip(":").upper()]
+    parts = [p for p in Path(rest).parts if p not in ("\\", "/")]
+    if not parts:
+        raise BackupError(f"Not a file path: {image_path}")
+    return backup_root.joinpath(*head, *parts[:-1], parts[-1] + BACKUP_SUFFIX)
+
+
+def is_within(child: Path, parent: Path) -> bool:
+    """True if child is parent or lies inside it (case-insensitive on Windows)."""
+    c = os.path.normcase(os.path.abspath(str(child)))
+    p = os.path.normcase(os.path.abspath(str(parent)))
+    try:
+        return os.path.commonpath([c, p]) == p
+    except ValueError:  # different drives
+        return False
+
+
+def _normalize_value(value: Any) -> Any:
+    """Tag values as text (lists stay lists), so a backup compares exactly."""
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    return str(value)
+
+
+def read_tag_snapshot(image_path: Path, timeout: int = 60) -> Optional[Dict[str, Any]]:
+    """
+    The managed tags (and their side-effect tags) of one image, keyed by
+    family-1 group (IFD0:Make, ExifIFD:ISO, XMP-dc:Subject...). Values are raw
+    (-n) and kept as text exactly as ExifTool gives them - numbers are not
+    parsed, so "1.50" stays "1.50". Binary values come as "base64:...".
+    Returns None if the file could not be read.
+    """
+    try:
+        result = run_exiftool_with_args_file(
+            ["-j", "-a", "-G1", "-n", "-b", *SNAPSHOT_READ_ARGS, str(image_path)],
+            timeout=timeout,
+        )
+        data = json.loads(result.stdout, parse_float=str, parse_int=str)
+    except subprocess.CalledProcessError as exc:
+        logger.error(f"Could not read tags of '{image_path}': {(exc.stderr or '').strip() or exc}")
+        return None
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError) as exc:
+        logger.error(f"Could not read tags of '{image_path}': {exc}")
+        return None
+    if not data or not isinstance(data, list) or not isinstance(data[0], dict):
+        return {}
+    entry = dict(data[0])
+    entry.pop("SourceFile", None)
+    return {k: _normalize_value(v) for k, v in entry.items() if v is not None}
+
+
+def _load_backup(path: Path) -> Optional[Dict[str, Any]]:
+    """Read a format-2 backup. None if there is none; BackupError if it is unusable."""
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BackupError(f"Cannot read backup '{path}': {exc}")
+    if (
+        not isinstance(data, dict)
+        or data.get("format") != BACKUP_FORMAT
+        or not isinstance(data.get("entries"), list)
+    ):
+        raise BackupError(f"Damaged or unknown backup file: '{path}'")
+    if int(data.get("format_version", 0)) > BACKUP_FORMAT_VERSION:
+        raise BackupError(f"Backup '{path}' was written by a newer version of this tool")
+    return data
+
+
+def _save_backup(path: Path, data: Dict[str, Any]) -> None:
+    """Write a backup atomically (temp file + rename), so a crash never leaves half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def _resolve_pending(record: Dict[str, Any], current: Dict[str, Any]) -> None:
+    """
+    A run that was killed between writing its backup entry and reading the
+    result back leaves the entry "pending". ExifTool replaces a file in one
+    step, so the file either has the run's values or the old ones: if the tags
+    still equal the entry's "before", the write never landed and the entry
+    goes; otherwise what is in the file now is what that run wrote.
+    """
+    entries = record["entries"]
+    if entries and entries[-1].get("status") == "pending":
+        entry = entries[-1]
+        if current == entry.get("before"):
+            entries.pop()
+        else:
+            entry["after"] = current
+            entry["status"] = "done"
+            entry["note"] = "result recorded later: the run was interrupted before recording it"
+
+
+def check_backup_root(backup_root: Path, target: Path) -> Optional[str]:
+    """Why this backup root cannot be used for this target (None if it can)."""
+    if is_within(backup_root, target):
+        return (
+            f"The backup folder '{backup_root}' is inside the folder being processed "
+            f"('{target}'). Backups must live outside the photo library: pick another "
+            "--backup-root."
+        )
+    try:
+        backup_root.mkdir(parents=True, exist_ok=True)
+        probe = backup_root / f".write-test-{os.getpid()}"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as exc:
+        return f"Cannot write to the backup folder '{backup_root}': {exc}"
+    return None
+
+
+def backup_and_apply(
+    img_path: Path,
+    commands: List[Tuple[str, str, str, str]],
+    backup_root: Path,
+    timeout: int = 60,
+) -> bool:
+    """
+    Back up the managed tags of one image, write the new values, and record
+    what was written. Returns True on success.
+
+    The backup is one small JSON per image outside the photo library. It is
+    never overwritten: each run appends an entry with the managed tags as they
+    were before ("before") and as the run left them ("after"), so the first
+    entry always holds the true original. A run that did not change the file
+    leaves no entry, so --restore never touches a file this tool did not change.
+    """
+    bpath = backup_path_for(img_path, backup_root)
+    try:
+        record = _load_backup(bpath)
+    except BackupError as exc:
+        logger.error(f"{exc}. '{img_path.name}' was not changed; fix or move that file first.")
+        return False
+
+    before = read_tag_snapshot(img_path, timeout)
+    if before is None:
+        logger.error(f"'{img_path.name}' was not changed: its tags could not be read for the backup.")
+        return False
+
+    created = record is None
+    if record is None:
         try:
-            with open(dest, "r", encoding="utf-8") as f:
-                content = f.read()
-            if content:
-                data = json.loads(content)
-                # Validate structure: must be a list with a dict containing key tags
-                if (
-                    isinstance(data, list)
-                    and len(data) > 0
-                    and isinstance(data[0], dict)
-                    and len(data[0]) >= 3
-                ):
-                    return img_path  # Already backed up and valid
-        except (json.JSONDecodeError, OSError):
-            pass  # Invalid or corrupt, will re-create
+            st = img_path.stat()
+        except OSError as exc:
+            logger.error(f"Cannot stat '{img_path}': {exc}")
+            return False
+        record = {
+            "format": BACKUP_FORMAT,
+            "format_version": BACKUP_FORMAT_VERSION,
+            "image": os.path.abspath(str(img_path)),
+            "created": _now(),
+            "original_file": {
+                "modified": datetime.datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(),
+                "mtime_ns": st.st_mtime_ns,
+                "size": st.st_size,
+            },
+            "entries": [],
+        }
+    else:
+        _resolve_pending(record, before)
+
+    entry: Dict[str, Any] = {
+        "action": "inject",
+        "status": "pending",
+        "time": _now(),
+        "tool_version": __version__,
+        "before": before,
+    }
+    record["entries"].append(entry)
+    try:
+        _save_backup(bpath, record)
+    except OSError as exc:
+        logger.error(f"Could not write backup '{bpath}': {exc}. '{img_path.name}' was not changed.")
+        return False
+
+    ok = apply_exif_commands(img_path, commands, timeout)
+
+    after = read_tag_snapshot(img_path, timeout)
+    if after is None:
+        logger.warning(
+            f"Could not read back '{img_path.name}' after writing; its backup keeps this run "
+            "as pending and the next run or --restore settles it."
+        )
+        return ok
 
     try:
-        result = run_exiftool_with_args_file(["-j", "-G", "-b", "-a", str(img_path)], timeout=timeout)
-        with open(dest, "w", encoding="utf-8") as f:
-            f.write(result.stdout)
-        logger.debug(f"EXIF backup created: {dest}")
-        return img_path
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
-        logger.error(f"Failed to backup EXIF for '{img_path}': {exc}")
-        return None
+        if after == before:
+            # The file was not changed (the write failed, or wrote what was
+            # already there): no entry, so --restore will leave this file alone.
+            record["entries"].pop()
+            if created and not record["entries"]:
+                bpath.unlink()
+            else:
+                _save_backup(bpath, record)
+            return ok
+        entry["after"] = after
+        entry["status"] = "done"
+        if not ok:
+            entry["note"] = "ExifTool reported an error, but the file changed"
+        _save_backup(bpath, record)
+    except OSError as exc:
+        logger.error(
+            f"Could not update backup '{bpath}': {exc}. It keeps this run as pending; "
+            "the next run or --restore settles it."
+        )
+    return ok
 
 
-def ensure_backup(image_paths: List[Path], backup_dir: Path, workers: int = 1, timeout: int = 60) -> List[Path]:
+_MISSING = object()
+
+
+def _plan_backup_restore(
+    record: Dict[str, Any], current: Dict[str, Any]
+) -> Tuple[Dict[str, Any], List[str], int]:
     """
-    Create an EXIF-only backup using ExifTool JSON format.
-    Returns list of images successfully backed up.
-    Parallelizes backup creation when workers > 1.
+    What to write to undo the runs recorded in a format-2 backup.
+
+    Returns (targets, left, runs): targets maps a family-1 tag to the value it
+    must get back (None = delete it); left lists the tags another program
+    changed after this tool wrote them (they are not touched); runs is the
+    number of runs being undone.
+
+    For each tag the runs are walked from the newest back: as long as the tag
+    holds what a run wrote, it goes back to what that run found. A tag that no
+    longer holds what the last run wrote was changed by someone else and stays.
     """
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    backed_up: List[Path] = []
-
-    if workers > 1 and len(image_paths) > 1:
-        logger.info(f"Backing up with {workers} parallel workers...")
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = {
-                ex.submit(_backup_single_image, img, backup_dir, timeout): img
-                for img in image_paths
-            }
-            for fut in as_completed(futures):
-                try:
-                    result = fut.result()
-                    if result:
-                        backed_up.append(result)
-                except Exception as exc:
-                    img_path = futures[fut]
-                    logger.error(f"Backup failed for {img_path}: {exc}")
-    else:
-        for img_path in image_paths:
-            result = _backup_single_image(img_path, backup_dir, timeout)
-            if result:
-                backed_up.append(result)
-
-    return backed_up
-
-
-def _managed_tags_to_delete(backup_entry: Dict[str, Any]) -> List[str]:
-    """
-    ExifTool delete arguments for every managed tag missing from the backup.
-
-    A tag in MANAGED_TAGS that is absent from the backup did not exist before
-    this script ran, so a faithful restore removes it. Without this step the
-    restore is a merge and leaves most of the injection in place: reverting a
-    typical roll used to bring back Make/Model/DateTimeOriginal while ISO,
-    LensModel, UserComment, CreateDate, Keywords and XMP Subject all stayed.
-    """
-    return [
-        delete_arg
-        for json_key, delete_arg in MANAGED_TAGS.items()
-        if json_key not in backup_entry
-    ]
-
-
-def restore_from_backup(folder: Path, timeout: int = 60) -> int:
-    """
-    Restore EXIF metadata from .film-metadata-injector-backup/ JSON files.
-    Returns number of images restored.
-
-    Two passes per image: the backup JSON is imported (restoring every tag it
-    holds, replacing list tags outright), then the managed tags that the backup
-    does NOT hold are deleted. Tags outside MANAGED_TAGS are left alone, so
-    metadata written by other tools survives.
-    """
-    backup_dir = folder / BACKUP_DIR_NAME
-    if not backup_dir.exists():
-        logger.warning(f"No backup folder found in: {folder}")
-        return 0
-
-    backup_files = sorted(backup_dir.glob("*.exif-backup.json"))
-    if not backup_files:
-        logger.info(f"No backup files found in: {backup_dir}")
-        return 0
-
-    restored_count = 0
-    for backup_file in backup_files:
-        # Extract original filename from backup filename
-        # e.g., "photo_001.jpg.exif-backup.json" -> "photo_001.jpg"
-        img_name = backup_file.name.removesuffix(".exif-backup.json")
-        img_path = folder / img_name
-
-        if not img_path.exists():
-            logger.warning(f"Original image not found for backup: {img_name}")
+    entries = record["entries"]
+    last_restore = max(
+        (i for i, e in enumerate(entries) if e.get("action") == "restore"), default=-1
+    )
+    runs: List[Dict[str, Any]] = []
+    for e in entries[last_restore + 1:]:
+        if e.get("action") != "inject":
             continue
+        if e.get("status") == "pending" or not isinstance(e.get("after"), dict):
+            # Interrupted run (see _resolve_pending): what is there now is its result.
+            e = dict(e, after=current)
+        runs.append(e)
+    if not runs:
+        return {}, [], 0
 
+    tags = set()
+    for e in runs:
+        tags |= set(e["before"]) | set(e["after"])
+
+    targets: Dict[str, Any] = {}
+    left: List[str] = []
+    for tag in sorted(tags):
+        if all(e["before"].get(tag) == e["after"].get(tag) for e in runs):
+            continue  # no run changed this tag
+        value = current.get(tag)
+        target: Any = _MISSING
+        for e in reversed(runs):
+            if e["after"].get(tag) != value:
+                break
+            value = e["before"].get(tag)
+            target = value
+        if target is _MISSING:
+            left.append(tag)
+        elif target != current.get(tag):
+            targets[tag] = target
+    return targets, left, len(runs)
+
+
+def _plan_legacy_restore(
+    legacy: Dict[str, Any], state: Dict[str, Any], skip: set
+) -> Dict[str, Any]:
+    """
+    What to write to put back the managed tags from a v1.0.0 backup (a full
+    `exiftool -j -G` dump). Only the managed tags, in the group the old
+    injection wrote them to; a managed tag absent from the dump did not exist
+    before that run, so it is deleted. Every other tag in the dump is ignored.
+    """
+    targets: Dict[str, Any] = {}
+    for key0, tag1 in LEGACY_TO_FAMILY1.items():
+        if tag1 in skip:
+            continue
+        want = _normalize_value(legacy[key0]) if legacy.get(key0) is not None else None
+        if isinstance(want, str) and want.startswith("base64:"):
+            logger.warning(f"Old backup holds binary data for {key0}; that tag is left as it is.")
+            continue
+        if want != state.get(tag1):
+            targets[tag1] = want
+    if targets:
+        for key0, tag1 in LEGACY_SIDE_EFFECTS.items():
+            want = _normalize_value(legacy[key0]) if legacy.get(key0) is not None else None
+            if want != state.get(tag1):
+                targets[tag1] = want
+    return targets
+
+
+def _restore_args(
+    img_path: Path,
+    targets: Dict[str, Tuple[Any, bool]],
+    current: Dict[str, Any],
+) -> List[str]:
+    """ExifTool arguments for a restore: only the target tags, in their own groups, -P."""
+    args = ["-P", "-overwrite_original"]
+    for tag, (value, raw) in sorted(targets.items()):
+        if value is None:
+            args.append(f"-{tag}=")
+            continue
+        # "^=" writes an empty string instead of deleting; "#" skips print
+        # conversion for values that were read raw (-n).
+        op = "#^=" if raw else "^="
+        for item in value if isinstance(value, list) else [value]:
+            args.append(f"-{tag}{op}{item}")
+    # ExifTool changes the side-effect tags by itself whenever it rewrites
+    # their block. Hold each one at its current value, so a restore does not
+    # change a tag it is not restoring.
+    for side_tag, prefix in SIDE_EFFECT_TAGS.items():
+        if side_tag in targets or not any(t.startswith(prefix) for t in targets):
+            continue
+        value = current.get(side_tag)
+        if value is None:
+            args.append(f"-{side_tag}=")
+        else:
+            for item in value if isinstance(value, list) else [value]:
+                args.append(f"-{side_tag}#^={item}")
+    args.append(str(img_path))
+    return args
+
+
+def restore_image(
+    img_path: Path,
+    backup_file: Optional[Path],
+    legacy_file: Optional[Path],
+    timeout: int = 60,
+) -> str:
+    """
+    Put back the managed tags of one image. Returns "restored", "unchanged"
+    (nothing to undo) or "failed".
+    """
+    record: Optional[Dict[str, Any]] = None
+    if backup_file is not None:
         try:
-            # The JSON stores SourceFile as the absolute path at backup time.
-            # If the folder was moved/renamed, ExifTool ignores the entry.
-            # Rewrite SourceFile to the current path before importing.
-            with open(backup_file, "r", encoding="utf-8") as f:
-                backup_data = json.load(f)
-            if not isinstance(backup_data, list) or not backup_data:
-                logger.warning(f"Invalid backup file, skipping: {backup_file.name}")
+            record = _load_backup(backup_file)
+        except BackupError as exc:
+            logger.error(f"{exc}. '{img_path.name}' was not restored.")
+            return "failed"
+
+    legacy: Optional[Dict[str, Any]] = None
+    if legacy_file is not None:
+        try:
+            data = json.loads(legacy_file.read_text(encoding="utf-8"), parse_float=str, parse_int=str)
+            if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+                raise ValueError("not an ExifTool JSON list")
+            legacy = data[0]
+        except (OSError, ValueError) as exc:
+            logger.error(f"Cannot read old backup '{legacy_file}': {exc}. '{img_path.name}' was not restored.")
+            return "failed"
+
+    current = read_tag_snapshot(img_path, timeout)
+    if current is None:
+        return "failed"
+
+    targets: Dict[str, Tuple[Any, bool]] = {}
+    left: List[str] = []
+    runs = 0
+    if record is not None:
+        planned, left, runs = _plan_backup_restore(record, current)
+        targets.update({tag: (value, True) for tag, value in planned.items()})
+        for tag in left:
+            if tag in SIDE_EFFECT_TAGS:
                 continue
-            backup_data[0]["SourceFile"] = str(img_path)
+            wrote = next(
+                (e.get("after", {}).get(tag) for e in reversed(record["entries"])
+                 if e.get("action") == "inject" and isinstance(e.get("after"), dict)),
+                None,
+            )
+            logger.warning(
+                f"{img_path.name}: {tag} was changed after this tool wrote it "
+                f"(now {current.get(tag)!r}, the tool wrote {wrote!r}); left as it is."
+            )
+    if legacy is not None:
+        state = dict(current)
+        for tag, (value, _) in targets.items():
+            if value is None:
+                state.pop(tag, None)
+            else:
+                state[tag] = value
+        for tag, value in _plan_legacy_restore(legacy, state, set(left)).items():
+            targets[tag] = (value, False)
 
-            with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".json", delete=False, encoding="utf-8"
-            ) as tmp:
-                json.dump(backup_data, tmp)
-                tmp_path = tmp.name
+    def record_restore(after: Dict[str, Any]) -> None:
+        if record is None or backup_file is None or runs == 0:
+            return
+        record["entries"].append({
+            "action": "restore",
+            "time": _now(),
+            "tool_version": __version__,
+            "before": current,
+            "after": after,
+            "left": left,
+        })
+        try:
+            _save_backup(backup_file, record)
+        except OSError as exc:
+            logger.warning(f"Could not record the restore in '{backup_file}': {exc}")
 
-            try:
-                result = run_exiftool_with_args_file(
-                    ["-j=" + tmp_path, "-overwrite_original", str(img_path)],
-                    timeout=timeout,
-                )
-                # ExifTool prints its "N image files updated" summary on STDERR,
-                # not stdout - checking stdout alone reported "0 restored" and a
-                # warning for every image even when the restore fully succeeded.
-                output = (result.stdout or "") + (result.stderr or "")
-                if "1 image files updated" in output or "1 image files unchanged" in output:
-                    # Second pass: drop the managed tags this image did not have
-                    # before, which -j= cannot express (it only writes values).
-                    to_delete = _managed_tags_to_delete(backup_data[0])
-                    if to_delete:
-                        run_exiftool_with_args_file(
-                            to_delete + ["-overwrite_original", str(img_path)],
-                            timeout=timeout,
-                        )
-                    logger.info(f"Restored: {img_name}")
-                    restored_count += 1
-                elif "in imported JSON database" in output:
-                    logger.error(f"Restore failed for {img_name}: SourceFile mismatch")
-                else:
-                    logger.warning(
-                        f"Unexpected ExifTool output restoring {img_name}: "
-                        f"{output.strip() or '(empty)'}"
-                    )
-            finally:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as exc:
-            logger.error(f"Failed to restore {img_name}: {exc}")
+    # A side-effect tag goes back only together with a managed tag of its own
+    # block, and only if no managed tag of that block is being left in place.
+    for side_tag, prefix in SIDE_EFFECT_TAGS.items():
+        if side_tag not in targets:
+            continue
+        restoring = any(t.startswith(prefix) and t not in SIDE_EFFECT_TAGS for t in targets)
+        leaving = any(t.startswith(prefix) and t not in SIDE_EFFECT_TAGS for t in left)
+        if not restoring or leaving:
+            del targets[side_tag]
 
-    return restored_count
+    if not any(tag not in SIDE_EFFECT_TAGS for tag in targets):
+        # Nothing managed to put back: do not rewrite the file at all.
+        logger.debug(f"{img_path.name}: managed tags already match the backup.")
+        record_restore(current)
+        return "unchanged"
+
+    args = _restore_args(img_path, targets, current)
+    try:
+        mtime_ns = img_path.stat().st_mtime_ns
+        run_exiftool_with_args_file(args, timeout=timeout, exact=True)
+        keep_mtime(img_path, mtime_ns)
+    except subprocess.CalledProcessError as exc:
+        detail = ((exc.stderr or "") + (exc.stdout or "")).strip() or str(exc)
+        logger.error(f"Restore failed for '{img_path}': {detail}")
+        return "failed"
+    except subprocess.TimeoutExpired:
+        logger.error(f"Timeout restoring '{img_path}'")
+        return "failed"
+    except OSError as exc:
+        logger.error(f"Restore failed for '{img_path}': {exc}")
+        return "failed"
+
+    after = read_tag_snapshot(img_path, timeout)
+    if after is None:
+        return "failed"
+    wrong = [
+        tag for tag, (value, raw) in targets.items()
+        if tag not in SIDE_EFFECT_TAGS and raw and after.get(tag) != value
+    ]
+    if wrong:
+        logger.error(
+            f"Restore of '{img_path.name}' did not stick for: {', '.join(wrong)} "
+            f"(expected {[targets[t][0] for t in wrong]!r}, got {[after.get(t) for t in wrong]!r})"
+        )
+        return "failed"  # not recorded: the next --restore tries again
+    record_restore(after)
+    logger.info(f"Restored: {img_path.name}")
+    return "restored"
+
+
+def restore_folder(folder: Path, backup_root: Path, timeout: int = 60) -> Tuple[int, int]:
+    """
+    Restore every image of one folder that has a backup (format 2 under the
+    backup root, or an old format-1 file in the folder's
+    .film-metadata-injector-backup/). Returns (restored, failed).
+    """
+    try:
+        images = get_image_files(folder)
+    except OSError as exc:
+        logger.error(f"Cannot list '{folder}': {exc}")
+        return 0, 1
+    legacy_dir = folder / BACKUP_DIR_NAME
+    mirrored_dir = backup_path_for(folder / "x", backup_root).parent
+    restored = failed = unchanged = 0
+    legacy_noted = False
+    names = {p.name for p in images}
+
+    for img in images:
+        v2 = backup_path_for(img, backup_root)
+        v1 = legacy_dir / f"{img.name}.exif-backup.json"
+        has_v2, has_v1 = v2.exists(), v1.exists()
+        if not (has_v2 or has_v1):
+            continue
+        if has_v1 and not legacy_noted:
+            logger.info(
+                f"Old (v1.0.0) backup folder in {folder}: it cannot tell a later edit by "
+                "another program from this tool's own, so the managed tags it holds are "
+                "put back as they were before that run."
+            )
+            legacy_noted = True
+        try:
+            status = restore_image(img, v2 if has_v2 else None, v1 if has_v1 else None, timeout)
+        except Exception as exc:  # one bad file must not stop the folder
+            logger.exception(f"Unexpected error restoring {img}: {exc}")
+            status = "failed"
+        if status == "restored":
+            restored += 1
+        elif status == "failed":
+            failed += 1
+        else:
+            unchanged += 1
+
+    if unchanged:
+        logger.info(f"{unchanged} image(s) in {folder} already match their backup; not touched.")
+
+    # Backups whose image is gone (renamed, moved or deleted) - say so.
+    for orphan_dir, suffix in ((mirrored_dir, BACKUP_SUFFIX), (legacy_dir, ".exif-backup.json")):
+        if not orphan_dir.is_dir():
+            continue
+        for b in sorted(orphan_dir.glob(f"*{suffix}")):
+            name = b.name[: -len(suffix)]
+            if name not in names:
+                logger.warning(f"Backup without its image (renamed, moved or deleted?): {b}")
+    return restored, failed
+
+
+def keep_mtime(image_path: Path, mtime_ns: int) -> None:
+    """
+    Put the modified date back to the exact nanosecond. ExifTool's -P keeps it
+    only to about a microsecond (Perl stores it as a float), and the restore
+    promises the date the file had.
+    """
+    try:
+        st = image_path.stat()
+        if st.st_mtime_ns != mtime_ns:
+            os.utime(image_path, ns=(st.st_atime_ns, mtime_ns))
+    except OSError as exc:
+        logger.warning(f"Could not keep the modified date of '{image_path}': {exc}")
 
 
 def apply_exif_commands(image_path: Path, commands: List[Tuple[str, str, str, str]], timeout: int = 60) -> bool:
@@ -879,6 +1338,9 @@ def apply_exif_commands(image_path: Path, commands: List[Tuple[str, str, str, st
     args: List[str] = []
     if not logger.isEnabledFor(logging.DEBUG):
         args.append("-q")
+    # -P keeps the file's modified date: for most scans it is the only record
+    # of when they were scanned.
+    args.append("-P")
     args.append("-overwrite_original")
     for field, _, new_val, _ in commands:
         # Bug A fix: ExifTool operators like += already include = in the field name
@@ -890,7 +1352,9 @@ def apply_exif_commands(image_path: Path, commands: List[Tuple[str, str, str, st
     args.append(str(image_path))
 
     try:
+        mtime_ns = image_path.stat().st_mtime_ns
         run_exiftool_with_args_file(args, timeout=timeout)
+        keep_mtime(image_path, mtime_ns)
         logger.debug(f"ExifTool OK: {image_path}")
         return True
     except subprocess.CalledProcessError as exc:
@@ -898,6 +1362,9 @@ def apply_exif_commands(image_path: Path, commands: List[Tuple[str, str, str, st
         return False
     except subprocess.TimeoutExpired:
         logger.error(f"Timeout writing EXIF to '{image_path}'")
+        return False
+    except OSError as exc:
+        logger.error(f"Failed to write EXIF to '{image_path}': {exc}")
         return False
 
 
@@ -992,6 +1459,7 @@ def process_folder(
     timeout_override: Optional[int] = None,
     dedup_mode: str = "normalize",
     cleanup_xmp_dtd: bool = False,
+    backup_root: Path = DEFAULT_BACKUP_ROOT,
 ) -> Tuple[int, int]:
     """
     Process a single film-roll folder.
@@ -1070,35 +1538,16 @@ def process_folder(
         logger.info("Dry-run mode. Use --apply to execute changes.")
         return len(cached_results), failed_count
 
-    # Phase 2: Backup before applying (abort if none succeed)
-    backup_dir = folder / BACKUP_DIR_NAME
-    backed_up = ensure_backup(list(cached_results.keys()), backup_dir, workers, timeout)
-    if not backed_up:
-        logger.error(f"No backups created for {folder}. Aborting to prevent data loss.")
-        return 0, failed_count + len(cached_results)
-
-    total_to_modify = len(cached_results)
-    backed_count = len(backed_up)
-    if backed_count < total_to_modify:
-        skipped = total_to_modify - backed_count
-        failed_count += skipped
-        logger.warning(
-            f"Backup partial: {backed_count}/{total_to_modify} images backed up. "
-            f"{skipped} image(s) will be skipped. Check logs above for details."
-        )
-    else:
-        logger.info(f"All {backed_count} images backed up successfully.")
-
-    # Only apply to images that were successfully backed up
-    images_to_apply = {img: cached_results[img] for img in backed_up if img in cached_results}
-
-    # Phase 3: Apply changes (parallel if workers > 1)
+    # Phase 2: back up each image's managed tags, write, record what was written.
+    # Done per image, so no image is ever written without its own backup.
+    images_to_apply = cached_results
+    logger.info(f"Backups of the managed tags go to: {backup_root}")
     modified_count = 0
     if workers > 1 and len(images_to_apply) > 1:
         logger.info(f"Applying with {workers} parallel workers...")
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futures = {
-                ex.submit(apply_exif_commands, img_path, commands, timeout): img_path
+                ex.submit(backup_and_apply, img_path, commands, backup_root, timeout): img_path
                 for img_path, commands in images_to_apply.items()
             }
             for fut in as_completed(futures):
@@ -1116,7 +1565,7 @@ def process_folder(
     else:
         for img_path, commands in images_to_apply.items():
             try:
-                if apply_exif_commands(img_path, commands, timeout):
+                if backup_and_apply(img_path, commands, backup_root, timeout):
                     modified_count += 1
                     logger.info(f"Applied: {img_path.name}")
                 else:
@@ -1190,7 +1639,17 @@ def parse_cli_args() -> argparse.Namespace:
     parser.add_argument(
         "--restore",
         action="store_true",
-        help="Restore EXIF from backups in .film-metadata-injector-backup/ folders",
+        help="Put back the tags this tool changed, from the backups under --backup-root "
+             "(also reads old .film-metadata-injector-backup/ folders). Tags changed "
+             "later by other programs are left as they are.",
+    )
+    parser.add_argument(
+        "--backup-root",
+        type=Path,
+        default=DEFAULT_BACKUP_ROOT,
+        help="Folder that holds the backups, outside the photo library; each image's "
+             "path is mirrored under it. Use the same folder for --apply and --restore. "
+             f"Default: {DEFAULT_BACKUP_ROOT}",
     )
     parser.add_argument(
         "--timeout",
@@ -1216,6 +1675,11 @@ def parse_cli_args() -> argparse.Namespace:
         "--verbose",
         action="store_true",
         help="Enable debug logging",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"film-metadata-injector {__version__}",
     )
     args = parser.parse_args()
     if args.workers < 1:
@@ -1247,7 +1711,14 @@ def main() -> None:
         )
 
     # Check dependencies
+    logger.info(f"film-metadata-injector {__version__}")
     check_exiftool()
+
+    backup_root = Path(os.path.abspath(str(args.backup_root.expanduser())))
+    if args.apply or args.restore:
+        problem = check_backup_root(backup_root, args.path)
+        if problem:
+            error_exit(problem)
 
     # Handle restore mode
     if args.restore:
@@ -1262,16 +1733,23 @@ def main() -> None:
             target_folders = sorted(_folders)
 
         logger.info(f"Restore mode: scanning {len(target_folders)} folder(s)")
+        logger.info(f"Backups are read from: {backup_root}")
         total_restored = 0
+        total_failed = 0
         for folder in target_folders:
-            backup_dir = folder / BACKUP_DIR_NAME
-            if backup_dir.exists():
+            try:
                 images = get_image_files(folder)
-                timeout = _compute_timeout(images, args.timeout)
-                restored = restore_from_backup(folder, timeout)
-                total_restored += restored
-        
+            except OSError:
+                images = []
+            timeout = _compute_timeout(images, args.timeout)
+            restored, failed = restore_folder(folder, backup_root, timeout)
+            total_restored += restored
+            total_failed += failed
+
         logger.info(f"Total images restored: {total_restored}")
+        if total_failed:
+            logger.error(f"Total images that could not be restored: {total_failed}")
+            sys.exit(1)
         return
 
     # Discover folders with metadata
@@ -1312,6 +1790,7 @@ def main() -> None:
             modified, failed = process_folder(
                 folder, metadata, threshold, args.apply, args.workers,
                 args.timeout, args.dedup_mode, args.cleanup_xmp_dtd,
+                backup_root,
             )
         except Exception as exc:
             logger.exception(f"Unexpected error processing {folder}: {exc}")
