@@ -272,7 +272,18 @@ The script uses Python's `ThreadPoolExecutor` (same approach as `jxl-photo`), sp
 
 Before the script writes a file, it saves that file's **managed tags** — the ones it may write: `Make`, `Model`, `ISO`, `LensModel`, `DateTimeOriginal`, `CreateDate`, `UserComment`, IPTC `Keywords`, `XMP-dc:Subject`, `XMP-exif:DateTimeDigitized`, plus `XMPToolkit` and the IPTC record versions that ExifTool changes by itself. Each tag is saved with the page/group it is in (`IFD0:Make`, `ExifIFD:ISO`...) and exactly as ExifTool reads it: `TRUE` stays `TRUE`, `1.50` stays `1.50`, `$`, `@`, `%`, quotes and line breaks stay as they are, and a value that is not valid UTF-8 (Latin-1 from an old scanner program) is kept as its bytes. (What ExifTool's own read leaves out — trailing spaces of `Make`/`Model`, bytes after a NUL, the storage type of `ISO`, the character-code header of `UserComment` — is not kept.) Nothing else is saved: no pixels, no page structure, no tags of other programs — only an identity of the image (see the restore). A backup is 1–4 KB.
 
-If a value the run would change cannot be written back exactly (for example a `UserComment` in Shift-JIS with an undefined character code, which ExifTool cannot write, or an `XMPToolkit` that is not UTF-8), the script does not touch that image and says why. The same for a TIFF with an EXIF block on more than one page: the injection would write into every page, and the backup could not keep each page's values apart.
+If a value the run would change cannot be written back exactly (for example a `UserComment` in Shift-JIS with an undefined character code, which ExifTool cannot write, or an `XMPToolkit` that is not UTF-8), the script does not touch that image and says why.
+
+**Metadata shapes it writes.** ExifTool writes EXIF, XMP and IPTC into one place (IFD0, page 1, of a TIFF; APP1/APP13 of a JPEG); a block found anywhere else stays where it is, and the file ends up with two. So the script reads where the blocks are (from the file's own structure) and writes only these shapes:
+
+- **TIFF:** the EXIF block, the XMP packet and the IPTC block each in IFD0 or absent; no EXIF, XMP or IPTC on a later page or in a SubIFD; no XMP inside the Photoshop block. IPTC inside the Photoshop block only as a byte-for-byte copy of IFD0's IPTC block (Photoshop saves TIFFs so; ExifTool writes IPTC into both, so they stay equal, and the restore checks the copy too).
+- **JPEG:** at most one EXIF segment, one XMP packet and one IPTC block.
+
+Any other shape — EXIF only on page 2 or in a SubIFD, XMP only on page 2 or only in the Photoshop block, IPTC only in the Photoshop block or on page 2 (ExifTool's `IPTC2`, which it cannot write back), two blocks of a kind — is refused before anything is written, with the reason, and the file is not touched.
+
+**Checked after the write too.** ExifTool writes the new version to a side file next to the image (`<name>.fmi-write-tmp`). The script reads that file's blocks back: if ExifTool added, moved or duplicated a block anywhere but where the image had none, or its tags do not read back exactly, the side file is thrown away, the image is never replaced (same bytes, same pixels), and the run says why and exits with code 1. Otherwise the side file replaces the image in one rename. A side file left by a killed run is removed by the next run of that image.
+
+**TIFFs need their pixel identity.** Before it writes a TIFF, the script hashes the pixels of its first page (tifffile + imagecodecs, see the restore). If they cannot be read (the modules are missing, or a codec is), the TIFF is not written: without that hash, a TIFF recompressed later (tiff-workflow compress) could never be restored.
 
 **Where.** In one folder **outside the photo library**, never inside a roll folder. Each image's path is mirrored under it:
 
@@ -303,10 +314,10 @@ python film_metadata_injector.py /path/to/folder --restore --recursive --backup-
 
 **What restore does, exactly.** For each image that has a backup:
 
-1. Checks that the file is the image every run to undo was made on. A JPEG is recognised by ExifTool's `ImageDataHash` (the image data; no metadata edit changes it). A TIFF also by a hash of its first page's decoded pixels, so a lossless recompression (tiff-workflow compress: uncompressed or LZW to Deflate) still counts as the same image. If files were renamed onto each other's names, or a file was replaced, the restore **refuses** it, names the runs it cannot undo, leaves the file and its backup untouched and exits with code 1. It never undoes only part of the runs. A file renamed to a new name is left as it is, and its orphaned backup is named.
+1. Checks that the file is the image every run to undo was made on. A JPEG is recognised by ExifTool's `ImageDataHash` (the image data; no metadata edit changes it). A TIFF also by a hash of its first page's decoded pixels, so a lossless recompression (tiff-workflow compress: uncompressed or LZW to Deflate) still counts as the same image. A planar-separate TIFF rewritten as contiguous (what tiff-workflow compress does) keeps its hash: the pixels are hashed with the samples last. If files were renamed onto each other's names, a file was replaced, or the pixels changed, the restore **refuses** it, names the runs it cannot undo and where the original values are (the first entry's `before` in the backup), leaves the file and its backup untouched and exits with code 1. It never undoes only part of the runs. A file renamed to a new name is left as it is, and its orphaned backup is named.
 2. Reads the managed tags as they are now.
 3. For each managed tag that a run changed: if the tag still holds what the script wrote, it goes back to what it was before the script's first run recorded in that backup root, in the same page/group (a tag that did not exist is deleted). If it no longer holds what the script wrote, another program changed it: the restore **leaves it** and prints a warning naming the tag. A later restore looks at it again, so once the other change is undone it goes back too.
-4. Writes only those tags, in one ExifTool call with `-P`, and reads them back: each must be exactly the original value as ExifTool reads it (letter case, spaces inside, `$`/`@`, the bytes of a non-UTF-8 value), the side-effect tags included, or the restore says which one is not and exits with code 1. Nothing else in the file is touched: the `SubfileType` of each TIFF page, other programs' tags and edits, the file date.
+4. Writes only those tags, in one ExifTool call with `-P`, and reads them back: each must be exactly the original value as ExifTool reads it (letter case, spaces inside, `$`/`@`, the bytes of a non-UTF-8 value), the side-effect tags included, or the restore says which one is not and exits with code 1. Such a failed restore is recorded in the backup, so the next restore knows what it wrote half-way (and does not take it for another program's edit): it tries again, and exits with code 1 again as long as a value does not come back. Nothing else in the file is touched: the `SubfileType` of each TIFF page, other programs' tags and edits, the file date.
 
 A file whose managed tags already match the backup is not rewritten at all, so restoring twice is safe, and a file the run never changed is never touched.
 
@@ -314,7 +325,7 @@ A file whose managed tags already match the backup is not rewritten at all, so r
 
 If each run used a different `--backup-root`, each root only knows its own runs: restore with the newest root first.
 
-**Interrupted runs.** If a run was killed after its backup entry and before it recorded the result, the restore credits it only with the tags that hold what it meant to write. A tag that holds neither that nor its old value (ExifTool may have cut or trimmed it, or another program changed it) is left as it is and named.
+**Interrupted runs.** If a run was killed after its backup entry and before it recorded the result, the restore credits it only with the tags that hold what it meant to write. A tag that holds neither that nor its old value (ExifTool may have cut or trimmed it, or another program changed it) is left as it is and named, and the restore exits with code 1: that file is not back to its original.
 
 **Old backups (v1.0.0).** `--restore` still reads the old `.film-metadata-injector-backup/` folders inside a roll folder, but takes only the managed tags from them. An old backup cannot tell a later edit by another program from the script's own, so those tags go back to their old values. New runs never write there; you can delete those folders after restoring.
 
@@ -349,7 +360,7 @@ Other formats are silently skipped.
 - ExifTool installed and on PATH
 - `pyyaml` (to read `.yaml`)
 - `rich` (optional, for colored dry-run tables)
-- `tifffile` and `imagecodecs` (to recognise a TIFF by its pixels; without them a TIFF recompressed after a run cannot be restored)
+- `tifffile` and `imagecodecs` (to recognise a TIFF by its pixels; without them the script does not write TIFFs)
 
 ## Tests
 
@@ -357,7 +368,7 @@ Other formats are silently skipped.
 python -m unittest discover -s tests -v
 ```
 
-End-to-end regression suite: it writes real JPEG/TIFF files, runs the script as a subprocess, and reads the result back with ExifTool. It covers re-run convergence on pre-threshold rolls, `--cleanup-xmp-dtd` vs. `scan_date`, CJK filenames on a cp1252 console, paths and values with `$`, `@`, `%`, `#`, quotes and Japanese, lossless TIFF recompression between runs, TIFFs with an EXIF block on every page, keyword deduplication, INI parsing, and (`tests/test_restore_backup.py`) the restore and the backup: multi-page TIFFs (main image + thumbnail + mask) keep their page structure and pixels, other programs' edits survive, unchanged files are not touched, file dates are kept, old backups still restore, long paths and names with `[ ]`, `%` and Japanese, values that are not UTF-8 or look like booleans, files swapped after the run, two runs at once, interrupted runs and damaged backups. Tests that need ExifTool skip themselves when it is not on PATH. `tests/test_injector.py` uses YAML metadata files, so it needs PyYAML.
+End-to-end regression suite: it writes real JPEG/TIFF files, runs the script as a subprocess, and reads the result back with ExifTool. It covers re-run convergence on pre-threshold rolls, `--cleanup-xmp-dtd` vs. `scan_date`, CJK filenames on a cp1252 console, paths and values with `$`, `@`, `%`, `#`, quotes and Japanese, lossless TIFF recompression between runs, TIFFs with an EXIF block on every page, planar-separate TIFFs, keyword deduplication, INI parsing, and (`tests/test_restore_backup.py`) the restore and the backup: multi-page TIFFs (main image + thumbnail + mask) keep their page structure and pixels, other programs' edits survive, unchanged files are not touched, file dates are kept, old backups still restore, long paths and names with `[ ]`, `%` and Japanese, values that are not UTF-8 or look like booleans, files swapped after the run, two runs at once, interrupted runs and damaged backups. TIFFs refused for their metadata shape (EXIF, XMP or IPTC outside IFD0, IPTC2), the check after the write, failed and interrupted restores that exit 1. Tests that need ExifTool skip themselves when it is not on PATH; those that write TIFFs need tifffile and skip without it. `tests/test_injector.py` uses YAML metadata files, so it needs PyYAML.
 
 The tests create their files in the system temp folder; set `TEMP`/`TMP` to point it at another drive.
 

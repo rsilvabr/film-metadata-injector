@@ -762,3 +762,20 @@ The review found that what the round promised works (36 inject + restore runs on
 #### Minors
 - An `XMPToolkit` (or another side-effect tag) that is not UTF-8 blocks the image when the run would rewrite its block; after a restore the side-effect tags are checked too, those it restores and those it holds.
 - After an interrupted run, a tag that holds neither its old value nor what the run meant to write (ExifTool cut or trimmed it, or another program changed it) is named and left, not dropped silently.
+
+### v1.1.0-dev1 fix pass 3 (the second review of the fix pass)
+
+#### B1: the injection itself could create the duplicate block the backup refuses
+**Cause:** ExifTool writes EXIF, XMP and IPTC into IFD0 of a TIFF. A TIFF whose EXIF block was only on page 2 or in a SubIFD, or whose XMP was only on page 2 or only inside the Photoshop block, got a second block in IFD0: "Applied", exit 0, and every later `--restore` refused the file ("EXIF block on 2 pages", "XMP-dc:Subject occurs more than once"); the original was in the backup and nothing could reach it. The check of fix pass 2 only looked at files that already had two blocks, and counted EXIF pointers of the main pages only.
+**Fix:** two layers. Before writing, the script reads where every EXIF, XMP and IPTC block is (each page and SubIFD of a TIFF, the IPTC and XMP inside a Photoshop block; the APP segments of a JPEG) and writes only the shapes it can put back: each block in IFD0 or absent (TIFF), at most one of each (JPEG); any other shape is refused with the reason, the file untouched. After writing, ExifTool's new version (written to a side file next to the image) is read back: if a block was added, moved or duplicated anywhere but where the image had none, or the tags do not read back exactly, the side file is thrown away, the image is never replaced, exit 1.
+
+#### B2: a second IPTC block (`IPTC2`) lost its keyword
+**Cause:** IPTC only in a TIFF's Photoshop block, or on page 2, is ExifTool's `IPTC2`, which it cannot write by name; the injection wrote it (with `-IPTC:Keywords`), the restore could not put it back, and the second `--restore` took the first one's half-done work for another program's edits and exited 0 with the keyword lost.
+**Fix:** such a TIFF is refused before writing. The library's two-IPTC-block TIFF still works: its Photoshop block holds a byte-for-byte copy of IFD0's IPTC block (Photoshop's layout), ExifTool writes IPTC into both, so both keep the same values and the restore checks the copy too. A restore that fails its own check is now recorded in the backup: the next restore takes what it wrote for its own, tries again, and exits 1 again as long as a value does not come back.
+
+#### Minors
+- A planar-separate TIFF rewritten as contiguous (tiff-workflow compress) keeps its pixel identity: the pixels are hashed with the samples last.
+- A TIFF whose pixels cannot be read (tifffile or imagecodecs missing, a codec missing) is not written at all, with the reason: without the pixel identity a TIFF recompressed later could never be restored. The restore's refusal names recompression and where the original values are.
+- A restore that leaves a tag of an interrupted run that holds neither its old value nor the run's exits 1 ("not back to its original").
+- The root folder is made absolute once: with a relative root, `" x.jpg"` was read as `"x.jpg"` (ExifTool strips a line's leading space) and the restore wrote the other file.
+- An injected value keeps its leading spaces (ExifTool drops one space after `=` of a plain argument-file line; the script now writes that space itself).

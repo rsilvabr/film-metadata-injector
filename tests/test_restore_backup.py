@@ -7,8 +7,9 @@ subprocess, the result read back with ExifTool. Metadata files are INI, so
 these tests also run where PyYAML is not installed.
 
 The multi-page TIFFs are built byte by byte below (uncompressed, 8-bit gray),
-so the suite still needs no image library; the same small parser reads each
-page's pixels back.
+and the same small parser reads each page's pixels back. The script writes a
+TIFF only with the hash of its pixels, so the tests that write TIFFs need
+tifffile and skip themselves without it.
 
 Run:  python -m unittest discover -s tests -v
 """
@@ -162,6 +163,9 @@ class RestoreTestCase(InjectorTestCase):
 
     def tiff_roll(self, folder: Path, name: str = "scan.tif", pages=((64, 48, 0), (16, 12, 1)),
                   seed: int = 0) -> Path:
+        if importlib.util.find_spec("tifffile") is None:
+            # The script writes a TIFF only with the hash of its pixels.
+            self.skipTest("tifffile not installed")
         img = folder / name
         make_tiff(img, list(pages), make="EPSON", seed=seed)
         (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
@@ -624,7 +628,11 @@ class TestRestoreFollowUps(RestoreTestCase):
         img.write_bytes(original)  # the image write never happened...
         self.set_tags(img, **{"EXIF:Make": "Leica"})  # ...and another program edits it
         result = self.restore(folder)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # Make holds neither its old value nor the run's: the restore cannot
+        # tell another program's edit from a value ExifTool cut, so it leaves
+        # it, names it, and (fix pass 3, m3) exits 1: not back to the original.
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("IFD0:Make holds neither", result.stdout + result.stderr)
         self.assertEqual(self.read_tags(img).get("EXIF:Make"), "Leica")
 
     def test_damaged_entry_is_refused_without_a_traceback(self) -> None:  # m9
@@ -910,6 +918,412 @@ class TestFixPass2Minors(RestoreTestCase):
         result = self.restore(folder)
         output = result.stdout + result.stderr
         self.assertIn("IPTC:Keywords holds neither its value from before", output)
+
+
+HAS_TIFFFILE = importlib.util.find_spec("tifffile") is not None
+
+
+def tiff_with_blocks(path: Path, pages: List[Dict[str, Any]]) -> None:
+    """
+    A little-endian TIFF, one 8x8 RGB strip per page, with metadata blocks
+    where asked. Per page: "ifd" [(tag, type, bytes)], "exif" and
+    "subifd_exif" [(tag, type, bytes)] (an ExifIFD of the page, or of a
+    SubIFD of it), "xmp", "iptc" and "irb" (a Photoshop block) as bytes.
+    Types: 2 ASCII, 3 SHORT, 7 UNDEFINED.
+    """
+    out = bytearray(b"II*\0" + struct.pack("<I", 0))
+
+    def blob(data: bytes) -> int:
+        offset = len(out)
+        out.extend(data + (b"\0" if len(data) % 2 else b""))
+        return offset
+
+    def ifd(entries: List[Tuple[int, int, int, bytes]]) -> Tuple[int, int]:
+        fields = []
+        for tag, typ, count, raw in sorted(entries):
+            fields.append((tag, typ, count, struct.pack("<I", blob(raw)) if len(raw) > 4 else raw.ljust(4, b"\0")))
+        offset = len(out)
+        out.extend(struct.pack("<H", len(fields)))
+        for tag, typ, count, raw in fields:
+            out.extend(struct.pack("<HHI", tag, typ, count) + raw)
+        next_at = len(out)
+        out.extend(struct.pack("<I", 0))
+        return offset, next_at
+
+    def field(tag: int, typ: int, raw: bytes) -> Tuple[int, int, int, bytes]:
+        return (tag, typ, len(raw) // (2 if typ == 3 else 1), raw)
+
+    def image(seed: int, subfile: int) -> List[Tuple[int, int, int, bytes]]:
+        strip = blob(bytes((seed * 7 + i) % 256 for i in range(192)))
+        bps = blob(struct.pack("<HHH", 8, 8, 8))
+        return [(254, 4, 1, struct.pack("<I", subfile)), (256, 3, 1, struct.pack("<HH", 8, 0)),
+                (257, 3, 1, struct.pack("<HH", 8, 0)), (258, 3, 3, struct.pack("<I", bps)),
+                (259, 3, 1, struct.pack("<HH", 1, 0)), (262, 3, 1, struct.pack("<HH", 2, 0)),
+                (273, 4, 1, struct.pack("<I", strip)), (277, 3, 1, struct.pack("<HH", 3, 0)),
+                (278, 3, 1, struct.pack("<HH", 8, 0)), (279, 4, 1, struct.pack("<I", 192))]
+
+    links = []
+    for i, page in enumerate(pages):
+        entries = image(i + 1, 0 if i == 0 else 2) + [field(*f) for f in page.get("ifd", [])]
+        if "exif" in page:
+            entries.append((34665, 4, 1, struct.pack("<I", ifd([field(*f) for f in page["exif"]])[0])))
+        if "subifd_exif" in page:
+            exif_at = ifd([field(*f) for f in page["subifd_exif"]])[0]
+            sub_at = ifd(image(50 + i, 1) + [(34665, 4, 1, struct.pack("<I", exif_at))])[0]
+            entries.append((330, 4, 1, struct.pack("<I", sub_at)))
+        for key, tag in (("xmp", 700), ("iptc", 33723), ("irb", 34377)):
+            if key in page:
+                entries.append(field(tag, 1 if key == "xmp" else 7, page[key]))
+        links.append(ifd(entries))
+    struct.pack_into("<I", out, 4, links[0][0])
+    for (_, next_at), (offset, _) in zip(links, links[1:]):
+        struct.pack_into("<I", out, next_at, offset)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(out))
+
+
+def xmp_packet(subject: Optional[str] = None, toolkit: Optional[str] = None) -> bytes:
+    tk = f" x:xmptk='{toolkit}'" if toolkit else ""
+    subj = f"<dc:subject><rdf:Bag><rdf:li>{subject}</rdf:li></rdf:Bag></dc:subject>" if subject else ""
+    return (f"<?xpacket begin='﻿' id='W5M0MpCehiHzreSzNTczkc9d'?><x:xmpmeta xmlns:x='adobe:ns:meta/'{tk}>"
+            "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' "
+            f"xmlns:dc='http://purl.org/dc/elements/1.1/'>{subj}</rdf:Description></rdf:RDF></x:xmpmeta>"
+            "<?xpacket end='w'?>").encode("utf-8")
+
+
+def iptc_block(keyword: str) -> bytes:
+    def dataset(number: int, data: bytes) -> bytes:
+        return bytes([0x1C, 2, number]) + struct.pack(">H", len(data)) + data
+    return dataset(0, b"\x00\x04") + dataset(25, keyword.encode("ascii"))
+
+
+def photoshop_block(*resources: Tuple[int, bytes]) -> bytes:
+    return b"".join(b"8BIM" + struct.pack(">H", rid) + b"\0\0" + struct.pack(">I", len(data)) + data
+                    + (b"\0" if len(data) % 2 else b"") for rid, data in resources)
+
+
+DATE_1 = (0x9003, 2, b"2001:01:01 10:00:00\0")
+DATE_2 = (0x9003, 2, b"2001:01:02 10:00:00\0")
+COLOR_SPACE = (0xA001, 3, struct.pack("<H", 1))
+MAKE_EPSON = (0x010F, 2, b"EPSON\0")
+
+
+@unittest.skipUnless(HAS_TIFFFILE, "tifffile not installed (a TIFF is written only with its pixel identity)")
+class TestFixPass3BlockShapes(RestoreTestCase):
+    """Fix pass 3, B1/B2: a TIFF whose EXIF, XMP or IPTC is not in IFD0 (on a
+    later page, in a SubIFD, inside the Photoshop block) was written: ExifTool
+    added a second block in IFD0, "Applied", exit 0, and every later restore
+    refused the file (or lost the IPTC2 keyword). Such files are refused
+    before anything is written, with the reason."""
+
+    SHAPES = {
+        "exif_page2_only_date": ([{"ifd": [MAKE_EPSON]}, {"exif": [DATE_2]}], "EXIF block in IFD1"),
+        "exif_page2_only_unmanaged": ([{"ifd": [MAKE_EPSON]}, {"exif": [COLOR_SPACE]}], "EXIF block in IFD1"),
+        "subifd_exif_only": ([{"ifd": [MAKE_EPSON], "subifd_exif": [DATE_2]}], "EXIF block in IFD0.SubIFD0"),
+        "subifd_exif_plus_page1": ([{"exif": [DATE_1], "subifd_exif": [COLOR_SPACE]}], "IFD0.SubIFD0"),
+        "xmp_page2_only": ([{}, {"xmp": xmp_packet("two", "TK2")}], "XMP packet in IFD1"),
+        "xmp_page2_and_empty_page1": ([{"xmp": xmp_packet()}, {"xmp": xmp_packet("two", "TK2")}],
+                                      "XMP packet in IFD1"),
+        "xmp_in_photoshop_block": ([{"exif": [DATE_1], "irb": photoshop_block((0x0424, xmp_packet("ps", "PSTK")))}],
+                                   "XMP inside the Photoshop block"),
+        "xmp_ifd0_no_subject_and_photoshop_subject": (
+            [{"exif": [DATE_1], "xmp": xmp_packet(), "irb": photoshop_block((0x0424, xmp_packet("two", "TK2")))}],
+            "XMP inside the Photoshop block"),
+        "iptc_only_in_photoshop_block": ([{"exif": [DATE_1], "irb": photoshop_block((0x0404, iptc_block("ps")))}],
+                                         "IPTC block inside the Photoshop block"),
+        "iptc_on_both_pages": ([{"iptc": iptc_block("one")}, {"iptc": iptc_block("two")}], "IPTC block in IFD1"),
+    }
+
+    def check_refused(self, name: str) -> None:
+        pages, reason = self.SHAPES[name]
+        folder = self.tmp / name
+        img = folder / "a.tif"
+        tiff_with_blocks(img, pages)
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        before = img.read_bytes()
+        result = self.inject(folder, "--scanner-threshold", "2100-01-01")
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn(reason, output)
+        self.assertNotIn("Applied:", output)
+        self.assertEqual(img.read_bytes(), before, f"{name}: the file must not be changed")
+        self.assertFalse(fmi.backup_path_for(img, self.backups).exists(), "nothing changed, nothing recorded")
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["a.tif", "film-metadata.ini"])
+
+    def test_exif_page2_only_date(self) -> None:
+        self.check_refused("exif_page2_only_date")
+
+    def test_exif_page2_only_unmanaged(self) -> None:
+        self.check_refused("exif_page2_only_unmanaged")
+
+    def test_subifd_exif_only(self) -> None:
+        self.check_refused("subifd_exif_only")
+
+    def test_subifd_exif_plus_page1(self) -> None:
+        self.check_refused("subifd_exif_plus_page1")
+
+    def test_xmp_page2_only(self) -> None:
+        self.check_refused("xmp_page2_only")
+
+    def test_xmp_page2_and_empty_page1(self) -> None:
+        self.check_refused("xmp_page2_and_empty_page1")
+
+    def test_xmp_in_photoshop_block(self) -> None:
+        self.check_refused("xmp_in_photoshop_block")
+
+    def test_xmp_ifd0_no_subject_and_photoshop_subject(self) -> None:
+        self.check_refused("xmp_ifd0_no_subject_and_photoshop_subject")
+
+    def test_iptc_only_in_photoshop_block(self) -> None:  # B2
+        self.check_refused("iptc_only_in_photoshop_block")
+
+    def test_iptc_on_both_pages(self) -> None:  # B2
+        self.check_refused("iptc_on_both_pages")
+
+    def test_iptc_copy_in_photoshop_block_still_restores(self) -> None:
+        """The library's two-IPTC-block TIFF: IFD0's IPTC block and the same
+        bytes again in the Photoshop block. ExifTool writes IPTC into both,
+        so the copy (IPTC2) follows the first block, and the restore checks it."""
+        folder = self.tmp / "copy"
+        img = folder / "a.tif"
+        block = iptc_block("one")
+        tiff_with_blocks(img, [{"exif": [DATE_1], "iptc": block, "irb": photoshop_block((0x0404, block))}])
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        before = self.dump(img)
+        result = self.inject(folder, "--scanner-threshold", "2100-01-01")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tags = fmi.read_tag_snapshot(img)
+        self.assertEqual(tags["IPTC:Keywords"], ["one", "Kodak Gold 200"])
+        self.assertEqual(tags["IPTC2:Keywords"], tags["IPTC:Keywords"])
+        result = self.restore(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_same_file(before, img, "IPTC block with its Photoshop copy")
+
+    def test_check_after_the_write_throws_away_a_new_block(self) -> None:
+        """The second layer: if ExifTool still adds, moves or duplicates a
+        block (the check before the write is made to miss it here), its new
+        version is thrown away and the image is not replaced."""
+        folder = self.tmp / "after"
+        img = folder / "a.tif"
+        tiff_with_blocks(img, self.SHAPES["exif_page2_only_date"][0])
+        before = img.read_bytes()
+        commands = [("-EXIF:Make", "EPSON", "Olympus", "camera_make"),
+                    ("-EXIF:DateTimeOriginal", "", "2023:03:01 00:00:00", "date")]
+        real = fmi.layout_problem
+        calls: List[int] = []
+
+        def misses_the_first(kind: str, blocks: List[Tuple[str, str]]) -> Optional[str]:
+            calls.append(1)
+            return None if len(calls) == 1 else real(kind, blocks)
+
+        fmi.layout_problem = misses_the_first
+        try:
+            with self.assertLogs("film_metadata_injector", "ERROR") as logs:
+                ok = fmi.backup_and_apply(img, commands, self.backups)
+        finally:
+            fmi.layout_problem = real
+        self.assertFalse(ok)
+        self.assertIn("thrown away", "\n".join(logs.output))
+        self.assertIn("EXIF block on 2 pages", "\n".join(logs.output))
+        self.assertEqual(img.read_bytes(), before, "the image must not be replaced")
+        self.assertFalse(fmi.backup_path_for(img, self.backups).exists())
+        self.assertEqual([p.name for p in folder.iterdir()], ["a.tif"], "no side file left")
+
+
+class TestLayoutRules(unittest.TestCase):
+    """Pure functions: the shapes accepted, and the changes a write may make."""
+
+    def test_accepted_and_refused_shapes(self) -> None:
+        ok = [("IFD0", "EXIF"), ("IFD0", "XMP"), ("IFD0", "IPTC"), ("IFD0", "IRB-IPTC-copy")]
+        self.assertIsNone(fmi.layout_problem("tiff", ok))
+        self.assertIsNone(fmi.layout_problem("tiff", []))
+        for bad in ([("IFD1", "EXIF")], [("IFD0", "EXIF"), ("IFD1", "EXIF")], [("IFD0.SubIFD0", "EXIF")],
+                    [("IFD1", "XMP")], [("IFD0", "IRB-XMP")], [("IFD0", "IRB-IPTC")], [("IFD1", "IPTC")]):
+            self.assertIsNotNone(fmi.layout_problem("tiff", bad), bad)
+        self.assertIsNone(fmi.layout_problem("jpeg", [("APP1", "EXIF"), ("APP1", "XMP"), ("APP13", "IPTC")]))
+        self.assertIsNotNone(fmi.layout_problem("jpeg", [("APP1", "EXIF"), ("APP1", "EXIF")]))
+
+    def test_changes_a_write_may_make(self) -> None:
+        before = [("IFD0", "EXIF")]
+        self.assertIsNone(fmi.layout_change_problem(
+            "tiff", before, [("IFD0", "EXIF"), ("IFD0", "XMP"), ("IFD0", "IPTC")]))
+        self.assertIn("moved or removed", fmi.layout_change_problem("tiff", before, []))
+        self.assertIsNotNone(fmi.layout_change_problem("tiff", [("IFD1", "XMP")], [("IFD0", "XMP")]))
+        self.assertIn("added", fmi.layout_change_problem(
+            "tiff", [], [("IFD0", "IPTC"), ("IFD0", "IRB-IPTC-copy")]))
+
+
+class TestFixPass3Restore(RestoreTestCase):
+    @unittest.skipUnless(HAS_TIFFFILE, "tifffile not installed")
+    def test_a_restore_that_failed_its_check_never_ends_in_exit_0(self) -> None:  # B2
+        """IPTC only in the Photoshop block (IPTC2) of a TIFF written by an
+        earlier build (the check before the write is switched off here): the
+        restore cannot write IPTC2, said so, but the second restore took the
+        first one's work for another program's edits, left everything and
+        exited 0 with the keyword lost. Now every restore of it exits 1."""
+        folder = self.tmp / "roll"
+        img = folder / "a.tif"
+        tiff_with_blocks(img, [{"exif": [DATE_1], "irb": photoshop_block((0x0404, iptc_block("ps")))}])
+        commands = fmi.build_exif_commands({"film": "Kodak Gold 200", "camera_make": "Olympus"},
+                                           fmi.get_exif_data(img), fmi.parse_date("2015-01-01"))
+        saved = {name: getattr(fmi, name, None) for name in ("layout_problem", "iptc2_problem")}
+        fmi.layout_problem = lambda kind, blocks: None
+        fmi.iptc2_problem = lambda snapshot: None
+        try:
+            self.assertTrue(fmi.backup_and_apply(img, commands, self.backups))
+        finally:
+            for name, check in saved.items():
+                if check is None:
+                    delattr(fmi, name)
+                else:
+                    setattr(fmi, name, check)
+        self.assertIn("Kodak Gold 200", raw_value(img, "IPTC2:Keywords").decode("utf-8"))
+
+        for attempt in (1, 2, 3):
+            result = self.restore(folder)
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, f"restore {attempt}: {output}")
+            self.assertIn("IPTC2", output)
+            self.assertNotIn("changed after this tool wrote it", output)
+
+    def test_a_failed_restore_is_not_taken_for_another_programs_edits(self) -> None:  # B2
+        """The same with a value no write can bring back (an IPTC2 value put
+        into the backup by hand): the first restore fails its check; the next
+        ones take what it wrote for its own, try again and fail again."""
+        folder = self.tmp / "roll"
+        img = self.make_image(folder / "r.jpg")
+        self.set_tags(img, **{"EXIF:Make": "NORITSU KOKI"})
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        self.assertEqual(self.inject(folder).returncode, 0)
+        backup = fmi.backup_path_for(img, self.backups)
+        data = json.loads(backup.read_text(encoding="utf-8"))
+        data["entries"][0]["before"]["IPTC2:Keywords"] = "lost"
+        backup.write_text(json.dumps(data), encoding="utf-8")
+
+        for attempt in (1, 2, 3):
+            result = self.restore(folder)
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, f"restore {attempt}: {output}")
+            self.assertIn("did not give back the exact value of: IPTC2:Keywords", output)
+            self.assertNotIn("changed after this tool wrote it", output)
+            self.assertEqual(self.read_tags(img).get("EXIF:Make"), "NORITSU KOKI")
+
+    def test_interrupted_run_with_a_cut_value_exits_1(self) -> None:  # m3
+        folder = self.tmp / "roll"
+        img = self.make_image(folder / "r.jpg")
+        (folder / "film-metadata.ini").write_text(f"film={'F' * 80}\n", encoding="utf-8")
+        self.inject(folder)
+        backup = fmi.backup_path_for(img, self.backups)
+        data = json.loads(backup.read_text(encoding="utf-8"))
+        data["entries"][-1]["status"] = "pending"
+        del data["entries"][-1]["after"]
+        backup.write_text(json.dumps(data), encoding="utf-8")
+        for _ in range(2):
+            result = self.restore(folder)
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn("not back to its original", output)
+
+    def test_relative_root_and_a_name_with_a_leading_space(self) -> None:  # m4
+        folder = self.tmp / "roll"
+        spaced = self.make_image(folder / " x.jpg")
+        plain = self.make_image(folder / "x.jpg")
+        self.set_tags(spaced, **{"EXIF:Make": "SPACED"})
+        self.set_tags(plain, **{"EXIF:Make": "PLAIN"})
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        dumps = {p: self.dump(p) for p in (spaced, plain)}
+
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, str(fmi.__file__), ".", *args, "--backup-root", str(self.backups)],
+                cwd=str(folder), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                timeout=300,
+            )
+
+        result = run("--apply")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.read_tags(spaced).get("EXIF:Make"), "Olympus")
+        self.assertEqual(self.read_tags(plain).get("EXIF:Make"), "Olympus")
+        result = run("--restore")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for path, dump in dumps.items():
+            self.assert_same_file(dump, path, repr(path.name))
+
+    def test_injected_value_keeps_its_leading_spaces(self) -> None:  # m5
+        folder = self.tmp / "roll"
+        img = self.make_image(folder / "r.jpg")
+        (folder / "film-metadata.ini").write_text(
+            'camera_make="  Lead"\ncamera_model=" M"\nfilm="  Film"\n', encoding="utf-8")
+        result = self.inject(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(raw_value(img, "IFD0:Make"), b"  Lead")
+        self.assertEqual(raw_value(img, "IFD0:Model"), b" M")
+        self.assertEqual(raw_value(img, "IPTC:Keywords"), b"  Film")
+
+    def test_side_file_of_a_killed_run_is_removed(self) -> None:
+        folder = self.tmp / "roll"
+        img = self.make_image(folder / "r.jpg")
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        stale = fmi.write_tmp_path(img)
+        stale.write_bytes(b"half a file")
+        result = self.inject(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(stale.exists())
+        self.assertEqual(self.read_tags(img).get("EXIF:Make"), "Olympus")
+        stale.write_bytes(b"half a file")  # the restore removes one too
+        result = self.restore(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(stale.exists())
+
+
+@unittest.skipUnless(HAS_TIFFFILE, "tifffile not installed")
+class TestFixPass3PixelIdentity(RestoreTestCase):
+    def test_planar_separate_tiff_restores_after_a_contiguous_recompress(self) -> None:  # m1
+        import numpy
+        import tifffile
+        folder = self.tmp / "roll"
+        img = folder / "planar.tif"
+        folder.mkdir(parents=True)
+        pixels = (numpy.arange(3 * 16 * 24) % 251).astype("uint8").reshape(3, 16, 24)
+        tifffile.imwrite(str(img), pixels, photometric="rgb", planarconfig="separate", metadata=None)
+        self.set_tags(img, **{"EXIF:Make": "EPSON"})
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        before = {t: self.read_tags(img).get(t) for t in ("EXIF:Make", "EXIF:Model", "EXIF:ISO", "IPTC:Keywords")}
+        self.assertEqual(self.inject(folder).returncode, 0)
+
+        new = folder / "contig.tmp.tif"
+        with tifffile.TiffFile(str(img)) as tif:
+            contiguous = numpy.moveaxis(tif.pages[0].asarray(), 0, -1)
+        tifffile.imwrite(str(new), contiguous, photometric="rgb", planarconfig="contig", compression="zlib",
+                         metadata=None)
+        fmi.run_exiftool_with_args_file(["-overwrite_original", "-P", "-tagsFromFile", str(img),
+                                         "-all:all", "-unsafe", str(new)])
+        os.replace(new, img)
+
+        result = self.restore(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual({t: self.read_tags(img).get(t) for t in before}, before)
+
+    def test_tiff_without_pixel_identity_is_not_written(self) -> None:  # m2
+        folder = self.tmp / "roll"
+        img = self.tiff_roll(folder)
+        before = img.read_bytes()
+        shim = self.tmp / "shim"
+        shim.mkdir()
+        (shim / "tifffile.py").write_text("raise ImportError('blocked for the test', name='tifffile')\n",
+                                          encoding="utf-8")
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(shim)}
+        result = subprocess.run(
+            [sys.executable, str(fmi.__file__), str(folder), "--apply", "--backup-root", str(self.backups)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=env, timeout=300,
+        )
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("pixels of its first page cannot be read", output)
+        self.assertIn("recompression", output)
+        self.assertEqual(img.read_bytes(), before)
 
 
 class TestMenuBackupRoot(unittest.TestCase):
