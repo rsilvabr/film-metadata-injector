@@ -1168,7 +1168,7 @@ class TestFixPass3Restore(RestoreTestCase):
                                            fmi.get_exif_data(img), fmi.parse_date("2015-01-01"))
         saved = {name: getattr(fmi, name, None) for name in ("layout_problem", "iptc2_problem")}
         fmi.layout_problem = lambda kind, blocks: None
-        fmi.iptc2_problem = lambda snapshot: None
+        fmi.iptc2_problem = lambda snapshot, layout=None: None
         try:
             self.assertTrue(fmi.backup_and_apply(img, commands, self.backups))
         finally:
@@ -1324,6 +1324,329 @@ class TestFixPass3PixelIdentity(RestoreTestCase):
         self.assertIn("pixels of its first page cannot be read", output)
         self.assertIn("recompression", output)
         self.assertEqual(img.read_bytes(), before)
+
+
+# ---------------------------------------------------------------------------
+# Fix pass 4
+# ---------------------------------------------------------------------------
+PS_SIG = b"Photoshop 3.0\0"
+XMP_SIG = b"http://ns.adobe.com/xap/1.0/\0"
+
+
+def iptc_city(city: str) -> bytes:
+    """An IPTC block holding only City (2:90): no keyword, no record version."""
+    return bytes([0x1C, 2, 90]) + struct.pack(">H", len(city)) + city.encode("ascii")
+
+
+def jpeg_with_segments(path: Path, segments: List[Tuple[int, bytes]]) -> Path:
+    """The test JPEG with these (marker, payload) segments right after its APP0."""
+    from test_injector import TINY_JPEG
+    cut = 4 + struct.unpack(">H", TINY_JPEG[4:6])[0]
+    segs = b"".join(b"\xff" + bytes([m]) + struct.pack(">H", len(p) + 2) + p for m, p in segments)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(TINY_JPEG[:cut] + segs + TINY_JPEG[cut:])
+    return path
+
+
+class TestFixPass4SecondIptcBlock(RestoreTestCase):
+    """Fix-check 3, B1 + m7: the shape check kept only the first IPTC resource
+    of a Photoshop block, so a second IPTC block (ExifTool's IPTC2, or a third,
+    IPTC3) was not seen; ExifTool wrote the keywords into it too ("Applied",
+    exit 0), and no restore could ever take them out again. Such a file is
+    now refused before writing, and the check after the write compares every
+    block, not one of each kind."""
+
+    JPEG_SHAPES = {
+        # checker's k09 j07: two APP13 segments, an XMP segment between them
+        "j07_two_app13_apart": [(0xED, PS_SIG + photoshop_block((0x0404, iptc_block("one")))),
+                                (0xE1, XMP_SIG + xmp_packet("one", "TK")),
+                                (0xED, PS_SIG + photoshop_block((0x0404, iptc_city("Sendai"))))],
+        # k09 j09: one APP13 segment with two IPTC resources
+        "j09_two_iptc_resources": [(0xED, PS_SIG + photoshop_block((0x0404, iptc_block("one")),
+                                                                   (0x0404, iptc_city("Sendai"))))],
+        # k09b jb1: the second APP13 after the XMP segment, City only
+        "jb1_second_app13_city_only": [(0xED, PS_SIG + photoshop_block((0x0404, iptc_block("one")))),
+                                       (0xE1, XMP_SIG + xmp_packet("one", "TK")),
+                                       (0xED, PS_SIG + photoshop_block((0x0404, iptc_city("Sendai"))))],
+        # k09b jb3: two adjacent APP13 segments
+        "jb3_adjacent_app13": [(0xED, PS_SIG + photoshop_block((0x0404, iptc_block("one")))),
+                               (0xED, PS_SIG + photoshop_block((0x0404, iptc_city("Sendai"))))],
+        # a third IPTC block (IPTC3)
+        "three_iptc_resources": [(0xED, PS_SIG + photoshop_block((0x0404, iptc_block("one")),
+                                                                 (0x0404, iptc_city("Sendai")),
+                                                                 (0x0404, iptc_city("Tokyo"))))],
+    }
+
+    def tiff_shapes(self) -> Dict[str, List[Dict[str, Any]]]:
+        block = iptc_block("one")
+        return {
+            # k09b tb1: IFD0's IPTC, its copy in the Photoshop block, and one more there (IPTC3)
+            "tb1_copy_plus_city": [{"exif": [DATE_1], "iptc": block,
+                                    "irb": photoshop_block((0x0404, block), (0x0404, iptc_city("Sendai")))}],
+            # the copy, then two more IPTC resources (IPTC3, IPTC4)
+            "copy_plus_two": [{"exif": [DATE_1], "iptc": block,
+                               "irb": photoshop_block((0x0404, block), (0x0404, iptc_city("Sendai")),
+                                                      (0x0404, iptc_city("Tokyo")))}],
+            # the copy twice
+            "copy_twice": [{"exif": [DATE_1], "iptc": block,
+                            "irb": photoshop_block((0x0404, block), (0x0404, block))}],
+        }
+
+    def check_refused(self, folder: Path, img: Path) -> None:
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        before = img.read_bytes()
+        result = self.inject(folder, "--scanner-threshold", "2100-01-01")
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("IPTC blocks", output)
+        self.assertNotIn("Applied:", output)
+        self.assertEqual(img.read_bytes(), before, "the file must not be changed")
+        self.assertFalse(fmi.backup_path_for(img, self.backups).exists(), "nothing changed, nothing recorded")
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted([img.name, "film-metadata.ini"]))
+
+    def test_jpeg_with_a_second_or_third_iptc_block_is_refused(self) -> None:
+        for name, segments in self.JPEG_SHAPES.items():
+            with self.subTest(name):
+                folder = self.tmp / name
+                self.check_refused(folder, jpeg_with_segments(folder / "a.jpg", segments))
+
+    def test_tiff_with_more_than_one_iptc_block_in_its_photoshop_block_is_refused(self) -> None:
+        for name, pages in self.tiff_shapes().items():
+            with self.subTest(name):
+                folder = self.tmp / name
+                img = folder / "a.tif"
+                tiff_with_blocks(img, pages)
+                self.check_refused(folder, img)
+
+    def apply_with_layout_check(self, img: Path, misses: str) -> Tuple[str, str]:
+        """backup_and_apply with the check before the write made to miss the
+        shape (the first layout_problem call, or every call)."""
+        commands = [("-EXIF:Make", "", "Olympus", "camera_make"),
+                    ("-IPTC:Keywords=", "one", "Kodak Gold 200", "film")]
+        real = fmi.layout_problem
+        calls: List[int] = []
+
+        def missing(kind: str, blocks: List[Tuple[str, str]]) -> Optional[str]:
+            calls.append(1)
+            return None if misses == "every" or len(calls) == 1 else real(kind, blocks)
+
+        fmi.layout_problem = missing
+        try:
+            with self.assertLogs("film_metadata_injector", "ERROR") as logs:
+                result = fmi.backup_and_apply(img, commands, self.backups)
+        finally:
+            fmi.layout_problem = real
+        return result, "\n".join(logs.output)
+
+    def test_check_after_the_write_sees_every_iptc_block(self) -> None:
+        for misses, reason in (("first", "2 IPTC blocks"), ("every", "IPTC2")):
+            with self.subTest(misses):
+                folder = self.tmp / misses
+                img = jpeg_with_segments(folder / "a.jpg", self.JPEG_SHAPES["j09_two_iptc_resources"])
+                before = img.read_bytes()
+                result, output = self.apply_with_layout_check(img, misses)
+                self.assertFalse(result)
+                self.assertIn("thrown away", output)
+                self.assertIn(reason, output)
+                self.assertEqual(img.read_bytes(), before, "the image must not be replaced")
+                self.assertFalse(fmi.backup_path_for(img, self.backups).exists())
+                self.assertEqual([p.name for p in folder.iterdir()], ["a.jpg"], "no side file left")
+
+    def test_parser_and_snapshot_rules(self) -> None:
+        img = jpeg_with_segments(self.tmp / "a.jpg", self.JPEG_SHAPES["three_iptc_resources"])
+        self.assertEqual(fmi.metadata_layout(img), ("jpeg", [("APP13", "IPTC")] * 3))
+        res = fmi._irb_resources(photoshop_block((0x0404, b"a"), (0x03ED, b"bb"), (0x0404, b"c")))
+        self.assertEqual(res, [(0x0404, b"a"), (0x03ED, b"bb"), (0x0404, b"c")])
+        copy = ("tiff", [("IFD0", "IPTC"), ("IFD0", "IRB-IPTC-copy")])
+        same = {"IPTC:Keywords": "k", "IPTC2:Keywords": "k"}
+        self.assertIsNone(fmi.iptc2_problem(same, copy))
+        self.assertIsNone(fmi.iptc2_problem(same))
+        self.assertIn("IPTC2", fmi.iptc2_problem(same, ("jpeg", [("APP13", "IPTC")])))
+        self.assertIn("IPTC3", fmi.iptc2_problem({**same, "IPTC3:Keywords": "k"}, copy))
+        self.assertIn("3 IPTC blocks", fmi.iptc2_problem({"IPTC:City": "a", "IPTC3:City": "a"}))
+        self.assertEqual(fmi._block("IPTC3:Keywords"), "IPTC:")
+        self.assertEqual(fmi._block("IPTC2:Keywords"), "IPTC:")
+        args = fmi._restore_args(img, {"IPTC3:Keywords": (None, True), "IPTC:Keywords": ("k", True)}, {},
+                                 lambda data: self.tmp / "v.bin")
+        self.assertFalse(any("IPTC3" in a for a in args), args)
+
+
+class TestFixPass4SideFile(RestoreTestCase):
+    """Fix-check 3, m1 / m3 / m6: the side file's name, the restore through
+    it, and another program holding the image open."""
+
+    def test_percent_codes_in_folder_and_file_names(self) -> None:  # m1
+        """ExifTool's -o reads %c / %C (a copy number) even in the expanded
+        name: the side file landed under another name, the image was not
+        written, and the log still said "Applied"."""
+        folder = self.tmp / "Roll 100%Color %c %C %d"
+        names = ["scan %c.jpg", "b %d %f %E %% %c %C %2c %-c %.3C %+lc.jpg", "100%.jpg", "%.jpg"]
+        images = [self.make_image(folder / n) for n in names]
+        for img in images:
+            self.set_tags(img, **{"EXIF:Make": "NORITSU KOKI"})
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        dumps = {img: self.dump(img) for img in images}
+        expected = sorted(names + ["film-metadata.ini"])
+
+        result = self.inject(folder)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(output.count("Applied:"), len(images), output)
+        for img in images:
+            self.assertEqual(self.read_tags(img).get("EXIF:Make"), "Olympus", img.name)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), expected, "no side file anywhere")
+
+        result = self.restore(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for img, dump in dumps.items():
+            self.assert_same_file(dump, img, img.name)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), expected, "no side file anywhere")
+
+    def test_exiftool_success_without_a_side_file_is_a_failure(self) -> None:  # m1
+        img = self.make_image(self.tmp / "roll" / "a.jpg")
+        before = img.read_bytes()
+        real = fmi.apply_exif_commands
+        fmi.apply_exif_commands = lambda *a, **k: True  # "ok", but nothing written where asked
+        try:
+            with self.assertLogs("film_metadata_injector", "ERROR") as logs:
+                result = fmi.backup_and_apply(img, [("-EXIF:Make", "", "Olympus", "camera_make")], self.backups)
+        finally:
+            fmi.apply_exif_commands = real
+        self.assertFalse(result)
+        self.assertIn("did not write its new version", "\n".join(logs.output))
+        self.assertEqual(img.read_bytes(), before)
+        self.assertFalse(fmi.backup_path_for(img, self.backups).exists())
+
+    def test_exiftools_own_leftover_does_not_block_a_restore(self) -> None:  # m3
+        """A restore killed while ExifTool rewrote the image in place left
+        <name>_exiftool_tmp, and every later restore failed with "Temporary
+        file already exists". The restore now writes through the side file."""
+        folder = self.tmp / "roll"
+        img = self.make_image(folder / "r.jpg")
+        self.set_tags(img, **{"EXIF:Make": "NORITSU KOKI"})
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        dump = self.dump(img)
+        self.assertEqual(self.inject(folder).returncode, 0)
+        leftover = folder / (img.name + "_exiftool_tmp")
+        leftover.write_bytes(b"half a file")
+        result = self.restore(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_same_file(dump, img, "restored next to ExifTool's leftover")
+        self.assertFalse(fmi.write_tmp_path(img).exists())
+
+    @unittest.skipUnless(os.name == "nt" and HAS_TIFFFILE, "Windows (taskkill) and tifffile")
+    def test_a_killed_restore_leaves_the_image_and_the_next_restore_works(self) -> None:  # m3
+        """Kill the whole --restore (the injector and its ExifTool) as soon as
+        ExifTool starts writing: the image is still the injected version, and
+        the next restore puts back the original."""
+        import numpy
+        import tifffile
+        folder = self.tmp / "roll"
+        folder.mkdir(parents=True)
+        img = folder / "big.tif"
+        row = (numpy.arange(5000 * 3) % 251).astype("uint8")
+        pixels = (numpy.arange(4000, dtype="uint8")[:, None] + row[None, :]).reshape(4000, 5000, 3)
+        tifffile.imwrite(str(img), pixels, photometric="rgb", metadata=None)  # 60 MB
+        self.set_tags(img, **{"EXIF:Make": "EPSON"})
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        dump = self.dump(img)
+        self.assertEqual(self.inject(folder).returncode, 0)
+        injected = img.read_bytes()
+        temps = [fmi.write_tmp_path(img), folder / (img.name + "_exiftool_tmp")]
+
+        proc = subprocess.Popen(
+            [sys.executable, str(fmi.__file__), str(folder), "--restore", "--backup-root", str(self.backups)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        )
+        killed = False
+        while proc.poll() is None:
+            if any(t.exists() for t in temps):
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
+                               capture_output=True)
+                killed = True
+                break
+        proc.wait(60)
+        if killed:
+            self.assertEqual(img.read_bytes(), injected, "a killed restore must not change the image")
+
+        result = self.restore(folder)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_same_file(dump, img, "restored after the kill")
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["big.tif", "film-metadata.ini"])
+
+    def hold_while_replacing(self, release_after: Optional[float]):
+        """Open the image (as a viewer does: no delete sharing) right before
+        the side file is to replace it; let go after release_after seconds."""
+        import threading
+        real = fmi.read_tag_snapshot
+        handles: List[Any] = []
+
+        def reading(path: Path, *args: Any, **kwargs: Any) -> Any:
+            out = real(path, *args, **kwargs)
+            if str(path).endswith(fmi.WRITE_TMP_SUFFIX) and not handles:
+                handles.append(open(str(path)[:-len(fmi.WRITE_TMP_SUFFIX)], "rb"))
+                if release_after is not None:
+                    threading.Timer(release_after, handles[0].close).start()
+            return out
+
+        fmi.read_tag_snapshot = reading
+
+        def undo() -> None:
+            fmi.read_tag_snapshot = real
+            for h in handles:
+                h.close()
+        return undo
+
+    @unittest.skipUnless(os.name == "nt", "Windows file sharing")
+    def test_replace_retries_while_another_program_holds_the_image(self) -> None:  # m6
+        commands = [("-EXIF:Make", "", "Olympus", "camera_make")]
+        img = self.make_image(self.tmp / "roll" / "a.jpg")
+        undo = self.hold_while_replacing(release_after=0.3)
+        try:
+            self.assertEqual(fmi.backup_and_apply(img, commands, self.backups), fmi.APPLIED)
+        finally:
+            undo()
+        self.assertEqual(self.read_tags(img).get("EXIF:Make"), "Olympus")
+
+        other = self.make_image(self.tmp / "roll2" / "b.jpg")
+        before = other.read_bytes()
+        undo = self.hold_while_replacing(release_after=None)
+        try:
+            with self.assertLogs("film_metadata_injector", "ERROR") as logs:
+                result = fmi.backup_and_apply(other, commands, self.backups)
+        finally:
+            undo()
+        self.assertFalse(result)
+        self.assertIn("another program may be holding it open", "\n".join(logs.output))
+        self.assertEqual(other.read_bytes(), before, "untouched")
+        self.assertFalse(fmi.backup_path_for(other, self.backups).exists())
+        self.assertEqual([p.name for p in other.parent.iterdir()], ["b.jpg"], "no side file left")
+
+    @unittest.skipUnless(os.name == "nt", "Windows file sharing")
+    def test_restore_held_open_fails_cleanly_then_works(self) -> None:  # m4 / m6
+        folder = self.tmp / "roll"
+        img = self.make_image(folder / "r.jpg")
+        self.set_tags(img, **{"EXIF:Make": "NORITSU KOKI"})
+        (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
+        dump = self.dump(img)
+        self.assertEqual(self.inject(folder).returncode, 0)
+        injected = img.read_bytes()
+        backup = fmi.backup_path_for(img, self.backups)
+        undo = self.hold_while_replacing(release_after=None)
+        try:
+            with self.assertLogs("film_metadata_injector", "ERROR"):
+                self.assertEqual(fmi.restore_image(img, backup, None), "failed")
+        finally:
+            undo()
+        self.assertEqual(img.read_bytes(), injected, "untouched")
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["film-metadata.ini", "r.jpg"])
+        undo = self.hold_while_replacing(release_after=0.3)
+        try:
+            self.assertEqual(fmi.restore_image(img, backup, None), "restored")
+        finally:
+            undo()
+        self.assert_same_file(dump, img, "restored once the other program let go")
 
 
 class TestMenuBackupRoot(unittest.TestCase):

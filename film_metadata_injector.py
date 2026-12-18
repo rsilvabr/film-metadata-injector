@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -923,11 +924,17 @@ _XMP_EXT_SIGNATURE = b"http://ns.adobe.com/xmp/extension/\x00"
 _PHOTOSHOP_SIGNATURE = b"Photoshop 3.0\x00"
 
 
-def _irb_resources(data: bytes) -> Dict[int, bytes]:
-    """The resources of a Photoshop block (8BIM records), by id (the first of each id)."""
-    out: Dict[int, bytes] = {}
+def _irb_resources(data: bytes) -> List[Tuple[int, bytes]]:
+    """
+    Every resource of a Photoshop block, in order: (id, data). Every one of
+    them, not the first of each id: a second IPTC resource (0x0404) is a
+    second IPTC block (ExifTool's IPTC2, IPTC3...). As ExifTool reads it: the
+    rare 'PHUT', 'DCSR', 'AgHg' and 'MeSa' records are read past, but only an
+    '8BIM' record holds IPTC or XMP; any other type ends the block.
+    """
+    out: List[Tuple[int, bytes]] = []
     q = 0
-    while q + 12 <= len(data) and data[q:q + 4] in (b"8BIM", b"PHUT", b"AgHg", b"DCSR"):
+    while q + 12 <= len(data) and data[q:q + 4] in (b"8BIM", b"PHUT", b"AgHg", b"DCSR", b"MeSa"):
         rid = struct.unpack(">H", data[q + 4:q + 6])[0]
         name_len = data[q + 6]
         q2 = q + 6 + ((name_len + 2) & ~1)
@@ -936,7 +943,8 @@ def _irb_resources(data: bytes) -> Dict[int, bytes]:
         size = struct.unpack(">I", data[q2:q2 + 4])[0]
         if q2 + 4 + size > len(data):
             raise LayoutError("damaged Photoshop block")
-        out.setdefault(rid, data[q2 + 4:q2 + 4 + size])
+        if data[q:q + 4] == b"8BIM":
+            out.append((rid, data[q2 + 4:q2 + 4 + size]))
         q = q2 + 4 + size + (size & 1)
     return out
 
@@ -1004,15 +1012,19 @@ def _tiff_layout(f: Any, head: bytes) -> List[Tuple[str, str]]:
             blocks.append((where, "IPTC"))
         if _TIFF_IRB in tags:
             resources = _irb_resources(tags[_TIFF_IRB][2])
-            if 0x0424 in resources:
-                blocks.append((where, "IRB-XMP"))
-            if 0x0404 in resources:
-                # The same IPTC block twice: in the IFD (tag 33723) and in the
-                # Photoshop block (Photoshop writes TIFFs so). ExifTool writes
-                # IPTC into both, so the copy keeps following the IFD's block.
-                ifd_iptc = tags.get(_TIFF_IPTC, (0, 0, b""))[2].rstrip(b"\x00")
-                same = bool(ifd_iptc) and resources[0x0404].rstrip(b"\x00") == ifd_iptc
-                blocks.append((where, "IRB-IPTC-copy" if same else "IRB-IPTC"))
+            for rid, data in resources:
+                if rid == 0x0424:
+                    blocks.append((where, "IRB-XMP"))
+            ifd_iptc = tags.get(_TIFF_IPTC, (0, 0, b""))[2].rstrip(b"\x00")
+            for rid, data in resources:
+                if rid == 0x0404:
+                    # The same IPTC block twice: in the IFD (tag 33723) and in
+                    # the Photoshop block (Photoshop writes TIFFs so). ExifTool
+                    # writes IPTC into both, so the copy keeps following the
+                    # IFD's block. Every IPTC resource is one entry: a second
+                    # one is refused (layout_problem).
+                    same = bool(ifd_iptc) and data.rstrip(b"\x00") == ifd_iptc
+                    blocks.append((where, "IRB-IPTC-copy" if same else "IRB-IPTC"))
         if _TIFF_SUBIFDS in tags and depth < 4:
             typ, count, data = tags[_TIFF_SUBIFDS]
             fmt = e + ("Q" if typ in (16, 18) else "I") * count
@@ -1066,11 +1078,13 @@ def _jpeg_layout(f: Any) -> List[Tuple[str, str]]:
         elif m == 0xED and data.startswith(_PHOTOSHOP_SIGNATURE):
             photoshop += data[len(_PHOTOSHOP_SIGNATURE):]  # ExifTool joins APP13 segments too
     if photoshop:
-        resources = _irb_resources(photoshop)
-        if 0x0404 in resources:
-            blocks.append(("APP13", "IPTC"))
-        if 0x0424 in resources:
-            blocks.append(("APP13", "IRB-XMP"))
+        # One entry per resource: two IPTC resources (in one APP13 segment or
+        # in two) are two IPTC blocks, which layout_problem refuses.
+        for rid, _ in _irb_resources(photoshop):
+            if rid == 0x0404:
+                blocks.append(("APP13", "IPTC"))
+            elif rid == 0x0424:
+                blocks.append(("APP13", "IRB-XMP"))
     return blocks
 
 
@@ -1114,9 +1128,9 @@ def layout_problem(kind: str, blocks: List[Tuple[str, str]]) -> Optional[str]:
     - TIFF: the EXIF block, the XMP packet and the IPTC block each in IFD0
       (page 1) or absent; no EXIF, XMP or IPTC on a later page or in a
       SubIFD; no XMP in the Photoshop block; IPTC in the Photoshop block only
-      as a byte-for-byte copy of IFD0's IPTC block (Photoshop's own layout).
+      as one byte-for-byte copy of IFD0's IPTC block (Photoshop's own layout).
     - JPEG: at most one EXIF segment, one XMP packet (plus its extension)
-      and one IPTC block.
+      and one IPTC block (one IPTC resource in all its Photoshop data).
 
     Anything else would make ExifTool write a second block next to the old
     one (it writes into IFD0), or write a block the restore cannot reach.
@@ -1139,6 +1153,11 @@ def layout_problem(kind: str, blocks: List[Tuple[str, str]]) -> Optional[str]:
         if "IRB-XMP" in places:
             return ("it has XMP inside the Photoshop block of " + ", ".join(places["IRB-XMP"])
                     + " (ExifTool would write a second XMP packet into IFD0)")
+        in_irb = places.get("IRB-IPTC", []) + places.get("IRB-IPTC-copy", [])
+        for where in sorted(set(in_irb)):
+            if in_irb.count(where) > 1:
+                return (f"it has {in_irb.count(where)} IPTC blocks inside the Photoshop block of {where} "
+                        "(ExifTool calls the further ones IPTC2, IPTC3... and cannot write them back)")
         if "IRB-IPTC" in places:
             return ("it has an IPTC block inside the Photoshop block of " + ", ".join(places["IRB-IPTC"])
                     + " that is not a copy of IFD0's IPTC block (ExifTool calls it IPTC2 and "
@@ -1151,9 +1170,12 @@ def layout_problem(kind: str, blocks: List[Tuple[str, str]]) -> Optional[str]:
         counts: Dict[str, int] = {}
         for _, block in blocks:
             counts[block] = counts.get(block, 0) + 1
-        for block, name in (("EXIF", "EXIF segments"), ("XMP", "XMP packets"), ("IPTC", "IPTC blocks")):
+        for block, name in (("EXIF", "EXIF segments"), ("XMP", "XMP packets")):
             if counts.get(block, 0) > 1:
                 return f"it has {counts[block]} {name}"
+        if counts.get("IPTC", 0) > 1:
+            return (f"it has {counts['IPTC']} IPTC blocks in its Photoshop (APP13) data (ExifTool calls "
+                    "the further ones IPTC2, IPTC3... and cannot write them back)")
         if counts.get("IRB-XMP"):
             return "it has XMP inside its Photoshop block"
         return None
@@ -1248,18 +1270,43 @@ def snapshot_from_json(entry: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
     return snapshot, image_hash
 
 
-def iptc2_problem(snapshot: Dict[str, Any]) -> Optional[str]:
+_FURTHER_IPTC = re.compile(r"^IPTC(\d+):")
+
+
+def _is_further_iptc(tag: str) -> bool:
+    """A tag of a second, third... IPTC block (ExifTool's IPTC2:, IPTC3:...)."""
+    return _FURTHER_IPTC.match(tag) is not None
+
+
+def iptc2_problem(
+    snapshot: Dict[str, Any], layout: Optional[Tuple[str, List[Tuple[str, str]]]] = None
+) -> Optional[str]:
     """
-    A second IPTC block (ExifTool's IPTC2: the copy in a TIFF's Photoshop
-    block, or one on page 2) cannot be written by name. Writing IPTC writes
-    both blocks, so the second one can only follow a first one that holds
-    the same values; anything else cannot be put back.
+    A second IPTC block (ExifTool's IPTC2) cannot be written by name, nor a
+    third (IPTC3...). Writing IPTC writes the first block and its one copy
+    in a TIFF's Photoshop block, so an IPTC2 can only be that copy, holding
+    the same values as the first block; anything else cannot be put back.
+    With the file's layout (metadata_layout), IPTC2 is allowed only in a
+    TIFF whose IFD0 has its IPTC block and its one copy in the Photoshop
+    block. A third block is always refused.
     """
-    if any(k.startswith("IPTC2:") for k in snapshot):
-        for name in sorted({k.partition(":")[2] for k in snapshot if k.startswith(("IPTC:", "IPTC2:"))}):
-            if snapshot.get("IPTC:" + name) != snapshot.get("IPTC2:" + name):
-                return (f"it has a second IPTC block (IPTC2) whose {name} differs from the first's; "
-                        "ExifTool cannot write that block back")
+    groups = sorted({m.group(0)[:-1] for m in (_FURTHER_IPTC.match(k) for k in snapshot) if m},
+                    key=lambda g: int(g[4:]))
+    if not groups:
+        return None
+    if groups != ["IPTC2"]:
+        return (f"it has {int(groups[-1][4:])} IPTC blocks ({', '.join(['IPTC'] + groups)}); ExifTool "
+                "cannot write the further ones back")
+    if layout is not None:
+        kind, blocks = layout
+        if not (kind == "tiff" and ("IFD0", "IPTC") in blocks
+                and blocks.count(("IFD0", "IRB-IPTC-copy")) == 1):
+            return ("it has a second IPTC block (IPTC2) that is not the copy of IFD0's IPTC block in a "
+                    "TIFF's Photoshop block; ExifTool cannot write that block back")
+    for name in sorted({k.partition(":")[2] for k in snapshot if k.startswith(("IPTC:", "IPTC2:"))}):
+        if snapshot.get("IPTC:" + name) != snapshot.get("IPTC2:" + name):
+            return (f"it has a second IPTC block (IPTC2) whose {name} differs from the first's; "
+                    "ExifTool cannot write that block back")
     return None
 
 
@@ -1282,7 +1329,11 @@ def _abs(path: Path) -> str:
 
 
 def read_tag_snapshot(
-    image_path: Path, timeout: int = 60, with_hash: bool = False, check_shape: bool = True
+    image_path: Path,
+    timeout: int = 60,
+    with_hash: bool = False,
+    check_shape: bool = True,
+    layout: Optional[Tuple[str, List[Tuple[str, str]]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     The managed tags (and their side-effect tags) of one image, keyed by
@@ -1298,12 +1349,16 @@ def read_tag_snapshot(
     not where this tool writes them (check_shape, see layout_problem), the
     same tag twice in one group (ExifTool's JSON would keep only one of them,
     so it is read with family-4 copy numbers to see it), a second IPTC block
-    (ExifTool's IPTC2) that is not a copy of the first, a structure. Such a
-    file must not be written.
+    (ExifTool's IPTC2) that is not a TIFF's copy of the first, or a third
+    one, a structure. Such a file must not be written. layout: the file's
+    metadata_layout when the caller has read it already (check_shape=False).
     """
     if check_shape:
         try:
-            problem = shape_problem(Path(image_path))
+            layout = metadata_layout(Path(image_path))
+            problem = layout_problem(*layout)
+        except LayoutError as exc:
+            problem = f"the structure of its metadata blocks cannot be read ({exc})"
         except OSError as exc:
             logger.error(f"Could not read '{image_path}': {exc}")
             return None
@@ -1324,7 +1379,7 @@ def read_tag_snapshot(
         if not data or not isinstance(data, list) or not isinstance(data[0], dict):
             return {}
         snapshot, image_hash = snapshot_from_json(data[0])
-        problem = iptc2_problem(snapshot)
+        problem = iptc2_problem(snapshot, layout)
         if problem:
             raise SnapshotError(problem)
 
@@ -1563,7 +1618,7 @@ def intended_values(
 def _block(tag: str) -> str:
     if tag.startswith("XMP-"):
         return "XMP-"
-    return "IPTC:" if tag.startswith(("IPTC:", "IPTC2:")) else "EXIF"
+    return "IPTC:" if tag.startswith("IPTC:") or _is_further_iptc(tag) else "EXIF"
 
 
 def _settle_pending(
@@ -1656,15 +1711,20 @@ def check_backup_root(backup_root: Path, target: Path) -> Optional[str]:
     return None
 
 
+APPLIED, UNCHANGED, FAILED = "applied", "unchanged", ""
+
+
 def backup_and_apply(
     img_path: Path,
     commands: List[Tuple[str, str, str, str]],
     backup_root: Path,
     timeout: int = 60,
-) -> bool:
+) -> str:
     """
     Back up the managed tags of one image, write the new values, and record
-    what was written. Returns True on success.
+    what was written. Returns APPLIED ("applied") when the image was replaced
+    by its new version, UNCHANGED ("unchanged") when ExifTool had nothing to
+    change, FAILED ("", false) otherwise: the image is then untouched.
 
     The backup is one small JSON per image outside the photo library. It is
     never overwritten: each run appends an entry with the managed tags as they
@@ -1680,10 +1740,10 @@ def backup_and_apply(
             return _backup_and_apply_locked(img_path, commands, bpath, timeout)
     except BackupBusy as exc:
         logger.error(f"'{img_path.name}' was not changed: {exc}.")
-        return False
+        return FAILED
     except OSError as exc:
         logger.error(f"'{img_path.name}' was not changed: cannot lock its backup: {exc}")
-        return False
+        return FAILED
 
 
 # ExifTool writes the new version of an image to this side file next to it
@@ -1697,14 +1757,63 @@ def write_tmp_path(img_path: Path) -> Path:
     return Path(_abs(img_path) + WRITE_TMP_SUFFIX)
 
 
+def exiftool_out_name(path: Path) -> str:
+    """
+    The side file's path as ExifTool's -o must be given it. -o reads its
+    value as a format twice: first %d, %f, %e... (the source file's folder,
+    name, extension), then %c / %C (a copy number), and neither step has an
+    escape. So a "%" of the real path ("scan %c.jpg", "Roll 100%Color")
+    would be read as a code. Every "%" is written "%%c": the "%c" is a copy
+    number that comes out empty (the side file does not exist: a leftover
+    was removed first), and it keeps the "%" before it from forming a code
+    with what follows, in both steps.
+    """
+    return str(path).replace("%", "%%c")
+
+
+# Another program that holds the image open (an indexer, Explorer's preview,
+# a viewer) makes a rename or a delete fail for a moment: tried again after
+# these pauses (about 1.5 s in all), as ExifTool does for its own rename.
+_RETRY_PAUSES = (0.05, 0.1, 0.2, 0.4, 0.8)
+
+
+def _retry_busy(action: Callable[[], Any]) -> Any:
+    """Run a file operation; while Windows says the file is in use, try again a few times."""
+    for pause in _RETRY_PAUSES:
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(pause)
+    return action()
+
+
+def replace_with_side_file(tmp: Path, img_path: Path, mtime_ns: int) -> None:
+    """
+    Put the checked new version (the side file) over the image in one
+    rename. The image's modified date is set on the side file first, so the
+    image never shows another date, even for a moment. Raises OSError if the
+    rename still fails after the retries; the image is then untouched.
+    """
+    st = tmp.stat()
+    if st.st_mtime_ns != mtime_ns:
+        os.utime(tmp, ns=(st.st_atime_ns, mtime_ns))
+    _retry_busy(lambda: os.replace(tmp, img_path))
+
+
 def _remove_quietly(path: Path, stale: bool = False) -> bool:
     """Remove a side file if it is there. False (and a warning) if it cannot be removed."""
+
+    def remove() -> None:
+        os.chmod(path, 0o666)
+        path.unlink()
+
     try:
         if path.exists():
-            os.chmod(path, 0o666)
-            path.unlink()
+            _retry_busy(remove)
             if stale:
                 logger.info(f"Removed '{path.name}', left by an interrupted run (the image itself was not changed by it).")
+        return True
+    except FileNotFoundError:
         return True
     except OSError as exc:
         logger.warning(f"Could not remove '{path}': {exc}")
@@ -1731,12 +1840,12 @@ def _backup_and_apply_locked(
     commands: List[Tuple[str, str, str, str]],
     bpath: Path,
     timeout: int,
-) -> bool:
+) -> str:
     try:
         record = _load_backup(bpath)
     except BackupError as exc:
         logger.error(f"{exc}. '{img_path.name}' was not changed; fix or move that file first.")
-        return False
+        return FAILED
 
     # A side file left by a run that was killed while ExifTool wrote it (this
     # run holds the image's lock, so no other run is writing it now).
@@ -1747,7 +1856,7 @@ def _backup_and_apply_locked(
             "ExifTool of an interrupted run may still be writing it; the image itself is not "
             "changed by it). Run again in a moment."
         )
-        return False
+        return FAILED
 
     # The metadata blocks must be where this tool writes them (read_tag_snapshot
     # refuses any other shape); their layout is kept to check the write.
@@ -1756,11 +1865,11 @@ def _backup_and_apply_locked(
     except (OSError, LayoutError) as exc:
         logger.error(f"'{img_path.name}' was not changed: the structure of its metadata blocks "
                      f"cannot be read ({exc}).")
-        return False
+        return FAILED
     before = read_tag_snapshot(img_path, timeout, with_hash=True)
     if before is None:
         logger.error(f"'{img_path.name}' was not changed: its tags could not be read for the backup.")
-        return False
+        return FAILED
     image_hash = before.pop(IMAGE_HASH_KEY, "")
 
     intended = intended_values(before, commands)
@@ -1780,7 +1889,7 @@ def _backup_and_apply_locked(
             f"'{img_path.name}' was not changed: the original value of {', '.join(blocked)} is not "
             "text (bytes that are not UTF-8), and ExifTool could not write it back exactly."
         )
-        return False
+        return FAILED
 
     # A TIFF is recognised by its pixels too (see tiff_pixel_hash). Without
     # that identity, a TIFF recompressed after the run (tiff-workflow
@@ -1795,14 +1904,14 @@ def _backup_and_apply_locked(
                 f"({exc}). Without them the restore could not recognise this TIFF after a lossless "
                 "recompression (tiff-workflow compress) and could never put it back."
             )
-            return False
+            return FAILED
 
     if record is None:
         try:
             st = img_path.stat()
         except OSError as exc:
             logger.error(f"Cannot stat '{img_path}': {exc}")
-            return False
+            return FAILED
         record = {
             "format": BACKUP_FORMAT,
             "format_version": BACKUP_FORMAT_VERSION,
@@ -1834,7 +1943,7 @@ def _backup_and_apply_locked(
         _save_backup(bpath, record)
     except OSError as exc:
         logger.error(f"Could not write backup '{bpath}': {exc}. '{img_path.name}' was not changed.")
-        return False
+        return FAILED
 
     # ExifTool writes the new version to the side file; it replaces the image
     # only if its blocks are still where they were (ExifTool adds a block
@@ -1845,12 +1954,20 @@ def _backup_and_apply_locked(
     except OSError as exc:
         logger.error(f"Cannot stat '{img_path}': {exc}")
         _drop_entry(record, entry, bpath)
-        return False
+        return FAILED
+    if not commands:
+        _drop_entry(record, entry, bpath)
+        return UNCHANGED
     ok = apply_exif_commands(img_path, commands, timeout, out_path=tmp)
     problem: Optional[str] = None
     after: Optional[Dict[str, Any]] = None
     if ok and not tmp.exists():
-        after = dict(before)  # ExifTool had nothing to change
+        # ExifTool's -o always writes its output: if it is not where it was
+        # asked, the image was not written (and "Applied" would be untrue).
+        logger.error(
+            f"'{img_path}' was not changed: ExifTool did not write its new version to '{tmp}'."
+        )
+        ok = False
     elif ok:
         try:
             kind_after, layout_after = metadata_layout(tmp)
@@ -1859,7 +1976,7 @@ def _backup_and_apply_locked(
         except (OSError, LayoutError) as exc:
             problem = f"the structure of its metadata blocks cannot be read ({exc})"
         if problem is None:
-            after = read_tag_snapshot(tmp, timeout, check_shape=False)
+            after = read_tag_snapshot(tmp, timeout, check_shape=False, layout=(kind_after, layout_after))
             if after is None:
                 problem = "its tags cannot be read back exactly"
     if problem:
@@ -1871,15 +1988,17 @@ def _backup_and_apply_locked(
         # The image was not replaced: it is exactly as it was.
         _remove_quietly(tmp)
         _drop_entry(record, entry, bpath)
-        return ok and not problem
+        return UNCHANGED if ok and not problem else FAILED
     try:
-        os.replace(tmp, img_path)
+        replace_with_side_file(tmp, img_path, mtime_ns)
     except OSError as exc:
-        logger.error(f"Failed to write EXIF to '{img_path}': cannot replace it with the new version: {exc}")
+        logger.error(
+            f"'{img_path}' was not changed: it could not be replaced by its new version ({exc}); "
+            "another program may be holding it open."
+        )
         _remove_quietly(tmp)
         _drop_entry(record, entry, bpath)
-        return False
-    keep_mtime(img_path, mtime_ns)
+        return FAILED
 
     try:
         entry["after"] = after
@@ -1890,7 +2009,7 @@ def _backup_and_apply_locked(
             f"Could not update backup '{bpath}': {exc}. It keeps this run as pending; "
             "the next run or --restore settles it."
         )
-    return True
+    return APPLIED
 
 
 _MISSING = object()
@@ -2056,16 +2175,19 @@ def _restore_args(
     targets: Dict[str, Tuple[Any, bool]],
     current: Dict[str, Any],
     value_file: Callable[[bytes], Path],
+    out_path: Optional[Path] = None,
 ) -> List[str]:
     """
     ExifTool arguments for a restore: only the target tags, in their own
-    groups, -P. Every line is a plain argument-file line: with `#^=` ExifTool
+    groups, -P. With out_path the restored version is written there (the
+    side file, see exiftool_out_name) and the image is not touched; without
+    it, in place. Every line is a plain argument-file line: with `#^=` ExifTool
     keeps the value as it is ($, @, %, #, quotes, backslashes, leading and
     trailing spaces). A `#[CSTR]` line is never used: ExifTool 13.59 leaves a
     backslash before every $ and @ there. A value with a line break or a NUL,
     and a binary value, go through a value file (`-TAG#<=file`, its bytes).
     """
-    args = ["-P", "-overwrite_original"]
+    args = ["-P"] + (["-o", exiftool_out_name(out_path)] if out_path is not None else ["-overwrite_original"])
 
     def add(tag: str, item: Any, raw: bool) -> None:
         if isinstance(item, dict):
@@ -2079,10 +2201,11 @@ def _restore_args(
 
     long_keyword = False
     for tag, (value, raw) in sorted(targets.items()):
-        if tag.startswith("IPTC2:"):
-            # ExifTool cannot write IPTC2 by name; the IPTC write goes to both
-            # blocks, and only files whose second block is a copy of the first
-            # are written at all (layout_problem). The check after the write
+        if _is_further_iptc(tag):
+            # ExifTool cannot write IPTC2 (or IPTC3...) by name; the IPTC
+            # write goes to IFD0's block and its Photoshop copy, and only files
+            # whose second block is that copy are written at all
+            # (layout_problem, iptc2_problem). The check after the write
             # still compares it.
             continue
         if value is None:
@@ -2167,8 +2290,16 @@ def _restore_image_locked(
             logger.error(f"Cannot read old backup '{legacy_file}': {exc}. '{img_path.name}' was not restored.")
             return "failed"
 
-    # A side file of an interrupted --apply (this restore holds the image's lock).
-    _remove_quietly(write_tmp_path(img_path), stale=True)
+    # A side file of an interrupted --apply or --restore (this restore holds
+    # the image's lock, so no other run is writing it now).
+    tmp = write_tmp_path(img_path)
+    if not _remove_quietly(tmp, stale=True):
+        logger.error(
+            f"'{img_path.name}' was not restored: its side file '{tmp.name}' is still in use (the "
+            "ExifTool of an interrupted run may still be writing it; the image itself is not "
+            "changed by it). Run again in a moment."
+        )
+        return "failed"
 
     current = read_tag_snapshot(img_path, timeout, with_hash=record is not None)
     if current is None:
@@ -2299,32 +2430,59 @@ def _restore_image_locked(
         path.write_bytes(data)
         return path
 
+    # Like the apply, ExifTool writes the restored version to the side file;
+    # it replaces the image (one rename) only once it has been read back. A
+    # restore killed on the way leaves the image as it was (and at most the
+    # side file, which the next run removes); the image is never deleted
+    # and renamed again, which ExifTool's in-place write does when its own
+    # rename fails (through a network share that can lose the image).
     held_now = {t: current.get(t) for t in _held_side_tags(targets)}
+    wrote = False
+    mtime_ns = 0
     try:
-        args = _restore_args(img_path, targets, current, value_file)
-        if any(not t.startswith("IPTC2:") for t in targets):  # else nothing ExifTool can write
+        args = _restore_args(img_path, targets, current, value_file, out_path=tmp)
+        if any(not _is_further_iptc(t) for t in targets):  # else nothing ExifTool can write
             mtime_ns = img_path.stat().st_mtime_ns
             run_exiftool_with_args_file(args, timeout=timeout)
-            keep_mtime(img_path, mtime_ns)
+            wrote = True
     except subprocess.CalledProcessError as exc:
         detail = ((exc.stderr or "") + (exc.stdout or "")).strip() or str(exc)
         logger.error(f"Restore failed for '{img_path}': {detail}")
+        _remove_quietly(tmp)
         return "failed"
     except subprocess.TimeoutExpired:
         logger.error(f"Timeout restoring '{img_path}'")
+        _remove_quietly(tmp)
         return "failed"
     except OSError as exc:
         logger.error(f"Restore failed for '{img_path}': {exc}")
+        _remove_quietly(tmp)
         return "failed"
     finally:
         for folder in workdir:
             shutil.rmtree(folder, ignore_errors=True)
 
-    after = read_tag_snapshot(img_path, timeout)
-    if after is None:
-        logger.error(f"'{img_path}' was written by the restore but cannot be read back; it may not "
-                     "be the original.")
+    if wrote and not tmp.exists():
+        logger.error(f"'{img_path}' was not restored: ExifTool did not write the restored version to "
+                     f"'{tmp}'. The image is left as it was.")
         return "failed"
+    after = read_tag_snapshot(tmp if wrote else img_path, timeout)
+    if after is None:
+        _remove_quietly(tmp)
+        logger.error(f"'{img_path}' was not restored: the restored version cannot be read back (see "
+                     "above). The image is left as it was.")
+        return "failed"
+    if wrote and after != current:
+        try:
+            replace_with_side_file(tmp, img_path, mtime_ns)
+        except OSError as exc:
+            _remove_quietly(tmp)
+            logger.error(f"'{img_path}' was not restored: it could not be replaced by its restored "
+                         f"version ({exc}); another program may be holding it open. The image is "
+                         "left as it was.")
+            return "failed"
+    else:
+        _remove_quietly(tmp)  # nothing changed: the image stays as it is
     # Every managed value must now be exactly the one asked for (the read is
     # exact: bytes, letter case, spaces). Old-format text values were stored
     # print-converted, so only their binary values are compared.
@@ -2509,13 +2667,9 @@ def apply_exif_commands(
     if out_path is None:
         args.append("-overwrite_original")
     else:
-        # -o reads its file name as a format ("%d" the image's folder, "%f"
-        # its name, "%E" its extension), with no way to write a literal "%d":
-        # so the side file is named by those codes, never spelled out (a
-        # folder or a name may hold "%d", "%f" or "50%off").
-        if Path(str(out_path)) != write_tmp_path(image_path):
-            raise ValueError(f"unexpected side file {out_path}")
-        args += ["-o", "%d%f%E" + WRITE_TMP_SUFFIX]
+        # -o reads its file name as a format ("%d", "%f", "%c"...): the
+        # side file's own path, every "%" escaped (see exiftool_out_name).
+        args += ["-o", exiftool_out_name(out_path)]
     for field, _, new_val, _ in commands:
         # Bug A fix: ExifTool operators like += already include = in the field name
         # Don't add another = or we get -Keywords+==value (keyword starts with =)
@@ -2732,9 +2886,12 @@ def process_folder(
             for fut in as_completed(futures):
                 try:
                     img_path = futures[fut]
-                    if fut.result():
+                    result = fut.result()
+                    if result == APPLIED:
                         modified_count += 1
                         logger.info(f"Applied: {img_path.name}")
+                    elif result == UNCHANGED:
+                        logger.info(f"Not changed (ExifTool had nothing to change): {img_path.name}")
                     else:
                         failed_count += 1
                 except Exception as exc:
@@ -2744,9 +2901,12 @@ def process_folder(
     else:
         for img_path, commands in images_to_apply.items():
             try:
-                if backup_and_apply(img_path, commands, backup_root, timeout):
+                result = backup_and_apply(img_path, commands, backup_root, timeout)
+                if result == APPLIED:
                     modified_count += 1
                     logger.info(f"Applied: {img_path.name}")
+                elif result == UNCHANGED:
+                    logger.info(f"Not changed (ExifTool had nothing to change): {img_path.name}")
                 else:
                     failed_count += 1
             except Exception as exc:
