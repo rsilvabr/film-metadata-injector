@@ -465,6 +465,22 @@ def raw_value(path: Path, tag: str) -> bytes:
     return result.stdout
 
 
+def record_a_cut_keyword(backup: Path) -> None:
+    """
+    Turn a done run whose film is 64 characters long into the record of a run
+    that meant to write 80 and was killed before it recorded its result, as
+    1.1.0-dev1 left it when ExifTool cut the IPTC keyword to 64 bytes. (Since
+    1.1.0-dev2 no run writes a cut value: ExifTool's warning is a failure.)
+    """
+    data = json.loads(backup.read_text(encoding="utf-8"))
+    entry = data["entries"][-1]
+    entry["status"] = "pending"
+    del entry["after"]
+    assert entry["intended"]["IPTC:Keywords"] == "F" * 64
+    entry["intended"]["IPTC:Keywords"] = "F" * 80
+    backup.write_text(json.dumps(data), encoding="utf-8")
+
+
 def write_exact(path: Path, *args: str) -> None:
     fmi.run_exiftool_with_args_file(["-overwrite_original", "-P", *args, str(path)])
 
@@ -474,11 +490,11 @@ class TestExactValues(RestoreTestCase):
     "base64:...", and TRUE/true/false came back as True/False, while the
     restore said "restored"."""
 
-    def check(self, img: Path, tags: List[str]) -> None:
+    def check(self, img: Path, tags: List[str], *options: str) -> None:
         folder = img.parent
         before = {t: raw_value(img, t) for t in tags}
         self.assertTrue(all(before.values()), before)
-        result = self.inject(folder)
+        result = self.inject(folder, *options)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         result = self.restore(folder)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -506,7 +522,14 @@ class TestExactValues(RestoreTestCase):
         img = self.make_image(folder / "r.jpg")
         write_exact(img, "-m", "-IPTC:Keywords=" + "K" * 80, "-IPTC:Keywords=short")
         (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
-        self.check(img, ["IPTC:Keywords"])
+        # Since 1.1.0-dev2 the default mode, which writes the whole list again,
+        # refuses this file: ExifTool would cut the long keyword.
+        before = img.read_bytes()
+        result = self.inject(folder)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("exceeds length limit", result.stdout + result.stderr)
+        self.assertEqual(img.read_bytes(), before)
+        self.check(img, ["IPTC:Keywords"], "--dedup-mode", "preserve")
 
     def test_usercomment_that_cannot_be_written_back_blocks_the_image(self) -> None:
         # A UserComment in Shift-JIS with an undefined character code: ExifTool
@@ -907,14 +930,9 @@ class TestFixPass2Minors(RestoreTestCase):
     def test_interrupted_run_with_a_cut_value_is_named(self) -> None:  # m3
         folder = self.tmp / "roll"
         img = self.tiff_roll(folder)
-        long_film = "F" * 80  # the IPTC keyword is cut to 64 bytes on write
-        (folder / "film-metadata.ini").write_text(f"film={long_film}\n", encoding="utf-8")
+        (folder / "film-metadata.ini").write_text(f"film={'F' * 64}\n", encoding="utf-8")
         self.inject(folder)
-        backup = fmi.backup_path_for(img, self.backups)
-        data = json.loads(backup.read_text(encoding="utf-8"))
-        data["entries"][-1]["status"] = "pending"
-        del data["entries"][-1]["after"]
-        backup.write_text(json.dumps(data), encoding="utf-8")
+        record_a_cut_keyword(fmi.backup_path_for(img, self.backups))
         result = self.restore(folder)
         output = result.stdout + result.stderr
         self.assertIn("IPTC:Keywords holds neither its value from before", output)
@@ -1211,13 +1229,9 @@ class TestFixPass3Restore(RestoreTestCase):
     def test_interrupted_run_with_a_cut_value_exits_1(self) -> None:  # m3
         folder = self.tmp / "roll"
         img = self.make_image(folder / "r.jpg")
-        (folder / "film-metadata.ini").write_text(f"film={'F' * 80}\n", encoding="utf-8")
+        (folder / "film-metadata.ini").write_text(f"film={'F' * 64}\n", encoding="utf-8")
         self.inject(folder)
-        backup = fmi.backup_path_for(img, self.backups)
-        data = json.loads(backup.read_text(encoding="utf-8"))
-        data["entries"][-1]["status"] = "pending"
-        del data["entries"][-1]["after"]
-        backup.write_text(json.dumps(data), encoding="utf-8")
+        record_a_cut_keyword(fmi.backup_path_for(img, self.backups))
         for _ in range(2):
             result = self.restore(folder)
             output = result.stdout + result.stderr

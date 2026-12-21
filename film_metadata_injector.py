@@ -252,8 +252,11 @@ def to_exif_datetime(date_str: str) -> str:
 # ---------------------------------------------------------------------------
 def run_exiftool_with_args_file(args: List[str], timeout: int = 60) -> subprocess.CompletedProcess:
     """
-    Run ExifTool with arguments passed via -@ file to avoid wildcard issues
-    with special characters (brackets, Japanese chars, etc.) in paths.
+    Run ExifTool with its arguments as an argument file on standard input
+    (`-@ -`, UTF-8, one argument per line), so special characters in paths and
+    values (brackets, Japanese...) reach it as they are and nothing is written
+    to the temp folder (whose own name could hold characters that ExifTool
+    cannot open). `-charset filename=utf8` says that the paths are UTF-8.
     Based on jxl-photo bug #5 fix.
 
     Every argument is one plain line. ExifTool strips a line's leading white
@@ -262,29 +265,38 @@ def run_exiftool_with_args_file(args: List[str], timeout: int = 60) -> subproces
     `#[CSTR]` lines are not used: ExifTool 13.59 leaves a backslash before
     every $ and @ in them.
     """
-    arg_file = ""
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8") as f:
-            for arg in args:
-                # Sanitize newlines to prevent breaking ExifTool arg-file parsing
-                safe_arg = str(arg).replace("\n", " ").replace("\r", " ")
-                f.write(safe_arg + "\n")
-            arg_file = f.name
-        
-        result = subprocess.run(
-            ["exiftool", "-@", arg_file],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=True,
-        )
-        return result
-    finally:
-        if arg_file and os.path.exists(arg_file):
-            os.unlink(arg_file)
+    lines = ["-charset", "filename=utf8"]
+    # A line break would split one argument into two.
+    lines += [str(arg).replace("\n", " ").replace("\r", " ") for arg in args]
+    command = ["exiftool", "-@", "-"]
+    raw = subprocess.run(
+        command,
+        input=("\n".join(lines) + "\n").encode("utf-8"),
+        capture_output=True,
+        timeout=timeout,
+    )
+    stdout, stderr = (
+        out.decode("utf-8", errors="replace").replace("\r\n", "\n") for out in (raw.stdout, raw.stderr)
+    )
+    if raw.returncode != 0:
+        raise subprocess.CalledProcessError(raw.returncode, command, stdout, stderr)
+    return subprocess.CompletedProcess(command, raw.returncode, stdout, stderr)
+
+
+def exiftool_warnings(stderr: str) -> Tuple[List[str], List[str]]:
+    """
+    What ExifTool said on stderr during a successful write, as (minor, other).
+    Minor: the lines that start with "Warning: [minor] " (small things it
+    fixed or passed over, such as a directory whose entries were out of
+    order). "[Minor]" with a capital is not one of them: ExifTool uses it when
+    it changed what was written ("exceeds length limit (truncated)").
+    """
+    minor: List[str] = []
+    other: List[str] = []
+    for line in stderr.splitlines():
+        if line.strip():
+            (minor if line.startswith("Warning: [minor] ") else other).append(line.strip())
+    return minor, other
 
 
 def error_exit(message: str) -> NoReturn:
@@ -2103,7 +2115,11 @@ def _backup_and_apply_locked(
     if not commands:
         _drop_entry(record, entry, bpath)
         return UNCHANGED
-    ok = apply_exif_commands(img_path, commands, timeout, out_path=tmp)
+    result = apply_exif_commands(img_path, commands, timeout, out_path=tmp)
+    ok = bool(result)
+    minor, warnings = exiftool_warnings(getattr(result, "stderr", None) or "")
+    for line in minor:
+        logger.debug(f"{img_path.name}: {line}")
     problem: Optional[str] = None
     after: Optional[Dict[str, Any]] = None
     if ok and not tmp.exists():
@@ -2135,6 +2151,15 @@ def _backup_and_apply_locked(
             f"'{img_path}' was not changed: ExifTool's new version was thrown away because "
             f"{problem}; the backup could not have put that version back to the original."
         )
+    if ok and warnings:
+        # Any warning but a "[minor]" one can mean that ExifTool wrote
+        # something else than it was given ("?" for a character the IPTC block
+        # cannot hold, a value cut at its length limit, a date left out).
+        logger.error(
+            f"'{img_path}' was not changed: ExifTool's new version was thrown away because ExifTool "
+            f"warned about it: {' | '.join(warnings)}"
+        )
+        ok = False
     if not ok or problem or after is None or after == before:
         # The image was not replaced: it is exactly as it was.
         _remove_quietly(tmp)
@@ -2828,18 +2853,18 @@ def apply_exif_commands(
     commands: List[Tuple[str, str, str, str]],
     timeout: int = 60,
     out_path: Optional[Path] = None,
-) -> bool:
+) -> Optional[subprocess.CompletedProcess]:
     """
-    Apply ExifTool commands to an image. Returns True on success. With
-    out_path, ExifTool writes the new version there and the image is not
-    touched (backup_and_apply checks it before it replaces the image).
+    Apply ExifTool commands to an image. Returns ExifTool's result (with its
+    stderr: see exiftool_warnings), or None if it failed. With out_path,
+    ExifTool writes the new version there and the image is not touched
+    (backup_and_apply checks it before it replaces the image).
     """
     if not commands:
-        return True
+        return subprocess.CompletedProcess([], 0, "", "")
 
-    args: List[str] = []
-    if not logger.isEnabledFor(logging.DEBUG):
-        args.append("-q")
+    # -q: no summary lines, so stderr holds warnings only.
+    args: List[str] = ["-q"]
     # -P keeps the file's modified date: for most scans it is the only record
     # of when they were scanned.
     args.append("-P")
@@ -2864,20 +2889,20 @@ def apply_exif_commands(
 
     try:
         mtime_ns = image_path.stat().st_mtime_ns
-        run_exiftool_with_args_file(args, timeout=timeout)
+        result = run_exiftool_with_args_file(args, timeout=timeout)
         if out_path is None:
             keep_mtime(image_path, mtime_ns)
         logger.debug(f"ExifTool OK: {image_path}")
-        return True
+        return result
     except subprocess.CalledProcessError as exc:
         logger.error(f"Failed to write EXIF to '{image_path}': {(exc.stderr or '').strip() or exc}")
-        return False
+        return None
     except subprocess.TimeoutExpired:
         logger.error(f"Timeout writing EXIF to '{image_path}'")
-        return False
+        return None
     except OSError as exc:
         logger.error(f"Failed to write EXIF to '{image_path}': {exc}")
-        return False
+        return None
 
 
 # ---------------------------------------------------------------------------
