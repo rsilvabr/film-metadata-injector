@@ -944,10 +944,10 @@ HAS_TIFFFILE = importlib.util.find_spec("tifffile") is not None
 def tiff_with_blocks(path: Path, pages: List[Dict[str, Any]]) -> None:
     """
     A little-endian TIFF, one 8x8 RGB strip per page, with metadata blocks
-    where asked. Per page: "ifd" [(tag, type, bytes)], "exif" and
+    where asked. Per page: "subfile" (its SubfileType), "ifd" [(tag, type, bytes)], "exif" and
     "subifd_exif" [(tag, type, bytes)] (an ExifIFD of the page, or of a
     SubIFD of it), "xmp", "iptc" and "irb" (a Photoshop block) as bytes.
-    Types: 2 ASCII, 3 SHORT, 7 UNDEFINED.
+    Types: 2 ASCII, 3 SHORT, 4 LONG, 5 RATIONAL, 7 UNDEFINED.
     """
     out = bytearray(b"II*\0" + struct.pack("<I", 0))
 
@@ -969,7 +969,7 @@ def tiff_with_blocks(path: Path, pages: List[Dict[str, Any]]) -> None:
         return offset, next_at
 
     def field(tag: int, typ: int, raw: bytes) -> Tuple[int, int, int, bytes]:
-        return (tag, typ, len(raw) // (2 if typ == 3 else 1), raw)
+        return (tag, typ, len(raw) // {3: 2, 4: 4, 5: 8}.get(typ, 1), raw)
 
     def image(seed: int, subfile: int) -> List[Tuple[int, int, int, bytes]]:
         strip = blob(bytes((seed * 7 + i) % 256 for i in range(192)))
@@ -982,7 +982,7 @@ def tiff_with_blocks(path: Path, pages: List[Dict[str, Any]]) -> None:
 
     links = []
     for i, page in enumerate(pages):
-        entries = image(i + 1, 0 if i == 0 else 2) + [field(*f) for f in page.get("ifd", [])]
+        entries = image(i + 1, page.get("subfile", 0 if i == 0 else 2)) + [field(*f) for f in page.get("ifd", [])]
         if "exif" in page:
             entries.append((34665, 4, 1, struct.pack("<I", ifd([field(*f) for f in page["exif"]])[0])))
         if "subifd_exif" in page:

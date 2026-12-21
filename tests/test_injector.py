@@ -92,9 +92,9 @@ class InjectorTestCase(unittest.TestCase):
 
     def run_injector(self, *args: str, encoding: str = "utf-8") -> subprocess.CompletedProcess:
         env = {**os.environ, "PYTHONIOENCODING": encoding}
-        if ("--apply" in args or "--restore" in args) and "--backup-root" not in args:
+        if "--backup-root" not in args:
             # Keep the backups inside this test's temp folder, never in the
-            # user's real backup folder.
+            # user's real backup folder (which the dry run reads too).
             args = (*args, "--backup-root", str(self.tmp / "backups"))
         return subprocess.run(
             [sys.executable, str(INJECTOR), *args],
@@ -104,8 +104,9 @@ class InjectorTestCase(unittest.TestCase):
 
 
 class TestDateConvergence(InjectorTestCase):
-    """Bug: a roll older than the scanner threshold never converged and the
-    preserved scanner date was overwritten on the second run."""
+    """Bug: an old roll never converged and the preserved scanner date was
+    overwritten on the second run. Since 1.1.0-dev2 the roll date replaces
+    any scanner date, whatever its year."""
 
     def test_pre_threshold_roll_converges_and_keeps_scanner_date(self) -> None:
         folder = self.tmp / "roll"
@@ -115,8 +116,8 @@ class TestDateConvergence(InjectorTestCase):
             **{"EXIF:Make": "NORITSU KOKI", "EXIF:Model": "QSS-32_33",
                "EXIF:DateTimeOriginal": "2001:01:01 00:00:00"},
         )
-        # Exposure date is BEFORE the default 2015-01-01 threshold - the normal
-        # case for analog film, and the one that used to loop forever.
+        # A roll older than the scanner's own (wrong) date: the case that used
+        # to loop forever.
         self.write_metadata(folder, "camera_make: Nikon\ncamera_model: F3\ndate: 1998-06-01\n")
 
         self.run_injector(str(folder), "--apply")
@@ -137,13 +138,17 @@ class TestDateConvergence(InjectorTestCase):
     def test_post_threshold_roll_is_idempotent(self) -> None:
         folder = self.tmp / "roll"
         img = self.make_image(folder / "r.jpg")
-        self.set_tags(img, **{"EXIF:DateTimeOriginal": "2001:01:01 00:00:00"})
+        # A real scan date of 2020 used to be kept ("looks real"); it is the
+        # date of the scan, so it moves to CreateDate.
+        self.set_tags(img, **{"EXIF:DateTimeOriginal": "2020:05:15 10:30:00"})
         self.write_metadata(folder, "camera_make: Nikon\nfilm: Tri-X 400\ndate: 2023-03-01\n")
 
         self.run_injector(str(folder), "--apply")
         second = self.run_injector(str(folder))
         self.assertIn("No changes needed", second.stdout + second.stderr)
-        self.assertEqual(self.read_tags(img)["EXIF:DateTimeOriginal"], "2023:03:01 00:00:00")
+        tags = self.read_tags(img)
+        self.assertEqual(tags["EXIF:DateTimeOriginal"], "2023:03:01 00:00:00")
+        self.assertEqual(tags["EXIF:CreateDate"], "2020:05:15 10:30:00")
 
 
 class TestCleanupXmpFlag(InjectorTestCase):

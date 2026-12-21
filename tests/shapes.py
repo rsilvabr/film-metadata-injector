@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""
+The shape table: one entry per kind of file the script meets (containers and
+date states), built byte by byte, with what a run must do to it.
+tests/test_shape_matrix.py takes every row through dry run, apply, second
+apply, an edit of the metadata file, restore and second restore.
+
+To add a row: add a Row to ROWS (its id becomes the test name). after and
+after_edit name only the tags the row is about; everything the script does
+not manage is compared for every row anyway.
+"""
+
+import struct
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_restore_backup import (  # noqa: E402
+    DAMAGED_IPTC, MAKE_EPSON, PS_SIG, XMP_SIG, iptc_block, iptc_city, jpeg_with_segments, photoshop_block,
+    tiff_with_blocks, xmp_packet)
+
+Entry = Tuple[int, int, bytes]  # tag, type, value bytes
+
+BASE_INI = "camera_make=Olympus\ncamera_model=Pen-F\nfilm=Kodak Gold 200\nnotes=trip\n"
+INI = BASE_INI + "iso=200\ndate=2023-03-01\n"
+EDITED = BASE_INI + "iso=400\ndate=2023-03-08\n"
+V, V2 = "2023:03:01 00:00:00", "2023:03:08 00:00:00"
+OLD, SCANNED, SCAN_INI = "2019:08:15 15:02:12", "2019:06:03 11:13:51", "2024:03:10 00:00:00"
+
+DTO, CREATE = "ExifIFD:DateTimeOriginal", "ExifIFD:CreateDate"
+SUB_O, OFF_O = "ExifIFD:SubSecTimeOriginal", "ExifIFD:OffsetTimeOriginal"
+SUB_D, OFF_D = "ExifIFD:SubSecTimeDigitized", "ExifIFD:OffsetTimeDigitized"
+XMP_DTD, XMP_DTO, XMP_CREATED = (
+    "XMP-exif:DateTimeDigitized", "XMP-exif:DateTimeOriginal", "XMP-photoshop:DateCreated")
+
+FRONTIER_BLANK = "    :  :     :  :  "
+NORITSU_BLANK = " " * 19
+
+
+# ---------------------------------------------------------------------------
+# Blocks
+# ---------------------------------------------------------------------------
+def text_entry(tag: int, value: str) -> Entry:
+    return tag, 2, value.encode("utf-8") + b"\0"
+
+
+def exif_dates(original: Optional[str] = None, created: Optional[str] = None, subsec: Optional[str] = None,
+               offset: Optional[str] = None) -> List[Entry]:
+    fields = ((0x9003, original), (0x9004, created), (0x9291, subsec), (0x9011, offset))
+    return sorted(text_entry(tag, value) for tag, value in fields if value is not None)
+
+
+CAMERA = [(0x829A, 5, struct.pack("<II", 1, 50)), (0x829D, 5, struct.pack("<II", 18, 10))]
+
+
+def exif_app1(ifd0: List[Entry], exif: List[Entry]) -> bytes:
+    """A JPEG's EXIF segment: IFD0 with these entries and an ExifIFD with those."""
+    out = bytearray(b"II*\0" + struct.pack("<I", 8))
+
+    def ifd(entries: List[Tuple[int, int, int, bytes]]) -> None:
+        extra_at = len(out) + 2 + 12 * len(entries) + 4
+        extra = bytearray()
+        out.extend(struct.pack("<H", len(entries)))
+        for tag, typ, count, raw in entries:
+            if len(raw) > 4:
+                field = struct.pack("<I", extra_at + len(extra))
+                extra.extend(raw + b"\0" * (len(raw) % 2))
+            else:
+                field = raw.ljust(4, b"\0")
+            out.extend(struct.pack("<HHI", tag, typ, count) + field)
+        out.extend(struct.pack("<I", 0) + extra)
+
+    def counted(entries: List[Entry]) -> List[Tuple[int, int, int, bytes]]:
+        return [(tag, typ, len(raw) // {3: 2, 4: 4, 5: 8}.get(typ, 1), raw) for tag, typ, raw in sorted(entries)]
+
+    first = counted(ifd0)
+    size = 2 + 12 * (len(first) + 1) + 4 + sum(len(r) + len(r) % 2 for *_, r in first if len(r) > 4)
+    ifd([*first, (0x8769, 4, 1, struct.pack("<I", 8 + size))])
+    assert len(out) == 8 + size
+    ifd(counted(exif))
+    return b"Exif\0\0" + bytes(out)
+
+
+def xmp_dates(**dates: str) -> bytes:
+    """An XMP packet with these dates: exif_DateTimeOriginal="2019-08-15T15:02:12"..."""
+    attributes = " ".join(f"{name.replace('_', ':')}='{value}'" for name, value in dates.items())
+    return (
+        "<?xpacket begin='\ufeff' id='W5M0MpCehiHzreSzNTczkc9d'?><x:xmpmeta xmlns:x='adobe:ns:meta/' x:xmptk='TK'>"
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' "
+        "xmlns:exif='http://ns.adobe.com/exif/1.0/' xmlns:photoshop='http://ns.adobe.com/photoshop/1.0/' "
+        f"{attributes}/></rdf:RDF></x:xmpmeta><?xpacket end='w'?>").encode()
+
+
+def dataset(number: int, value: str) -> bytes:
+    return bytes([0x1C, 2, number]) + struct.pack(">H", len(value)) + value.encode("ascii")
+
+
+# ---------------------------------------------------------------------------
+# Containers
+# ---------------------------------------------------------------------------
+def build(path: Path, exif: Optional[List[Entry]] = None, xmp: Optional[bytes] = None,
+          iptc: Optional[bytes] = None, make: bool = True, pages: int = 1) -> Path:
+    """
+    One small image, a JPEG or a TIFF by its extension, with these blocks
+    (exif None: no EXIF block). pages: 1, or 3 (main image, reduced copy,
+    mask) as SilverFast writes them; TIFF only.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ifd0 = [MAKE_EPSON] if make else []
+    if path.suffix.lower() in (".jpg", ".jpeg"):
+        segments = []
+        if exif is not None:
+            segments.append((0xE1, exif_app1(ifd0, exif)))
+        if xmp is not None:
+            segments.append((0xE1, XMP_SIG + xmp))
+        if iptc is not None:
+            segments.append((0xED, PS_SIG + photoshop_block((0x0404, iptc))))
+        return jpeg_with_segments(path, segments)
+    page: Dict[str, Any] = {"ifd": ifd0}
+    for key, value in (("exif", exif), ("xmp", xmp), ("iptc", iptc)):
+        if value is not None:
+            page[key] = value
+    tiff_with_blocks(path, [page, {"subfile": 1}, {"subfile": 4}][:pages])
+    return path
+
+
+# The containers every date row is run in: name -> (file name, pages).
+CONTAINERS = {"jpeg": ("a.jpg", 1), "tiff": ("a.tif", 1), "tiff3": ("a.tif", 3)}
+
+
+class Row(NamedTuple):
+    """
+    One row of the table. blocks: the arguments of build. after / after_edit:
+    tag -> value (None: absent) after the first apply, and after the metadata
+    file was changed from ini to edited and applied. refused: the reason, if
+    the file must be left alone and counted as failed (seen in the dry run).
+    """
+
+    blocks: Dict[str, Any]
+    after: Dict[str, Optional[str]] = {}
+    after_edit: Dict[str, Optional[str]] = {}
+    ini: str = INI
+    edited: str = EDITED
+    refused: str = ""
+    says: str = ""  # text the first apply must print
+    containers: Tuple[str, ...] = tuple(CONTAINERS)
+
+
+def _follows(**fixed: Optional[str]) -> Dict[str, Dict[str, Optional[str]]]:
+    """DateTimeOriginal follows the metadata file; the other tags named stay as given."""
+    tags = {{"create": CREATE, "dtd": XMP_DTD, "sub": SUB_O, "off": OFF_O, "sub_d": SUB_D,
+             "off_d": OFF_D}[k]: v for k, v in fixed.items()}
+    return {"after": {DTO: V, **tags}, "after_edit": {DTO: V2, **tags}}
+
+
+ROWS: Dict[str, Row] = {
+    # --- containers (C5 is every date row in "tiff3")
+    "C1_C3_C5_with_exif": Row({"exif": exif_dates(created=SCANNED)}, **_follows(create=SCANNED)),
+    "C2_C4_no_exif_block": Row({"exif": None, "make": False}, **_follows(create=None, dtd=None)),
+    # --- dates
+    "D0_absent": Row({"exif": [(0xA001, 3, struct.pack("<H", 1))]}, **_follows(create=None, dtd=None)),
+    "D1_frontier_blank": Row({"exif": exif_dates(FRONTIER_BLANK, SCANNED)}, **_follows(create=SCANNED, dtd=None)),
+    "D2_noritsu_spaces": Row({"exif": exif_dates(NORITSU_BLANK, NORITSU_BLANK)},
+                             **_follows(create=NORITSU_BLANK, dtd=None)),
+    "D2_noritsu_empty": Row({"exif": exif_dates("", "")}, **_follows(create="", dtd=None)),
+    "D3_zeros": Row({"exif": exif_dates("0000:00:00 00:00:00", "0000:00:00 00:00:00")},
+                    **_follows(create="0000:00:00 00:00:00", dtd=None)),
+    "D4a_real_date_no_createdate": Row({"exif": exif_dates(OLD)}, **_follows(create=OLD, dtd=OLD)),
+    "D4a_real_date_blank_createdate": Row({"exif": exif_dates(OLD, NORITSU_BLANK)}, **_follows(create=OLD, dtd=OLD)),
+    "D4b_real_date_real_createdate": Row({"exif": exif_dates(OLD, SCANNED)}, **_follows(create=SCANNED, dtd=None),
+                                         says="the old date is only in the backup"),
+    "D4c_scan_date": Row({"exif": exif_dates(OLD)}, **_follows(create=SCAN_INI, dtd=SCAN_INI),
+                         ini=INI + "scan_date=2024-03-10\n", edited=EDITED + "scan_date=2024-03-10\n"),
+    "D7_not_a_date": Row({"exif": exif_dates("yesterday at 15h")}, refused="neither a date nor blank"),
+    "D8_camera_photo": Row({"exif": sorted(exif_dates(OLD) + CAMERA)}, **_follows(create=OLD, dtd=OLD)),
+    "D9_fraction_and_zone_deleted": Row({"exif": exif_dates(OLD, SCANNED, "65", "+09:00")},
+                                        **_follows(create=SCANNED, sub=None, off=None, sub_d=None, off_d=None)),
+    "D9_fraction_and_zone_moved": Row({"exif": exif_dates(OLD, None, "65", "+09:00")},
+                                      **_follows(create=OLD, sub=None, off=None, sub_d="65", off_d="+09:00")),
+    "D10_xmp_copies": Row(
+        {"exif": exif_dates(OLD, SCANNED),
+         "xmp": xmp_dates(exif_DateTimeOriginal="2019-08-15T15:02:12.65+09:00", photoshop_DateCreated="2019-08-15")},
+        after={DTO: V, XMP_DTO: V, XMP_CREATED: V}, after_edit={DTO: V2, XMP_DTO: V2, XMP_CREATED: V2}),
+    "D10_one_xmp_copy": Row(
+        {"exif": exif_dates(OLD, SCANNED), "xmp": xmp_dates(photoshop_DateCreated="2019-08-15T15:02")},
+        after={DTO: V, XMP_DTO: None, XMP_CREATED: V}, after_edit={DTO: V2, XMP_DTO: None, XMP_CREATED: V2}),
+    "D11_iptc_date": Row({"exif": exif_dates(), "iptc": dataset(55, "20190508")},
+                         **_follows(create=None), ),
+    "D11_iptc_date_and_time": Row({"exif": exif_dates(), "iptc": dataset(55, "20190508") + dataset(60, "150212")},
+                                  **_follows(create=None)),
+    "D12_no_date": Row({"exif": exif_dates(OLD, SCANNED, "65", "+09:00"),
+                        "xmp": xmp_dates(exif_DateTimeOriginal="2019-08-15T15:02:12")},
+                       after={DTO: OLD, CREATE: SCANNED, SUB_O: "65", OFF_O: "+09:00", XMP_DTO: OLD},
+                       after_edit={DTO: OLD, CREATE: SCANNED, SUB_O: "65", OFF_O: "+09:00", XMP_DTO: OLD},
+                       ini=BASE_INI + "iso=200\n", edited=BASE_INI + "iso=400\n"),
+    "D12_date_unknown": Row({"exif": exif_dates(FRONTIER_BLANK, SCANNED)},
+                            after={DTO: FRONTIER_BLANK, CREATE: SCANNED},
+                            after_edit={DTO: FRONTIER_BLANK, CREATE: SCANNED},
+                            ini=INI + "date_precision=Unknown\n", edited=EDITED + "date_precision=Unknown\n"),
+}
+
+# C6: shapes refused before anything is written; the dry run says so too.
+# name -> (file name, builder arguments for tiff_with_blocks or jpeg_with_segments, reason)
+REFUSED_SHAPES: Dict[str, Tuple[str, Any, str]] = {
+    "C6_exif_on_page_2": ("a.tif", [{}, {"exif": exif_dates(OLD)}], "EXIF block in IFD1"),
+    "C6_exif_on_two_pages": ("a.tif", [{"exif": exif_dates(OLD)}, {"exif": exif_dates(OLD)}], "EXIF block on 2 pages"),
+    "C6_exif_in_subifd": ("a.tif", [{"subifd_exif": exif_dates(OLD)}], "IFD0.SubIFD0"),
+    "C6_xmp_on_page_2": ("a.tif", [{}, {"xmp": xmp_packet("two")}], "XMP packet in IFD1"),
+    "C6_iptc_on_page_2": ("a.tif", [{}, {"iptc": iptc_block("two")}], "IPTC block in IFD1"),
+    "C6_xmp_in_photoshop_block": ("a.tif", [{"irb": photoshop_block((0x0424, xmp_packet("ps")))}],
+                                  "XMP inside the Photoshop block"),
+    "C6_second_iptc_block": ("a.jpg", [(0xED, PS_SIG + photoshop_block((0x0404, iptc_block("one")),
+                                                                       (0x0404, iptc_city("Sendai"))))],
+                             "IPTC blocks"),
+    "C6_rare_photoshop_record": ("a.jpg", [(0xED, PS_SIG + photoshop_block((0x0404, iptc_block("one"))).replace(
+        b"8BIM", b"MeSa"))], "'MeSa' record"),
+    "C6_old_photoshop_header": ("a.jpg", [(0xED, b"Adobe_Photoshop2.5:" + b"\0" * 8)], "Adobe_Photoshop2.5"),
+    "C6_damaged_iptc": ("a.jpg", [(0xED, PS_SIG + photoshop_block((0x0404, DAMAGED_IPTC)))], "is damaged"),
+}
+
+
+def build_refused(path: Path, blocks: Any) -> Path:
+    if path.suffix == ".jpg":
+        return jpeg_with_segments(path, blocks)
+    tiff_with_blocks(path, blocks)
+    return path
