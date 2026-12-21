@@ -292,7 +292,7 @@ class TestBackup(RestoreTestCase):
         self.assertLess(backup.stat().st_size, 4096)
 
         data = json.loads(backup.read_text(encoding="utf-8"))
-        self.assertEqual(data["format_version"], 2)
+        self.assertEqual(data["format_version"], fmi.BACKUP_FORMAT_VERSION)
         allowed = {
             "IFD0:Make", "IFD0:Model", "ExifIFD:ISO", "ExifIFD:LensModel",
             "ExifIFD:DateTimeOriginal", "ExifIFD:CreateDate", "ExifIFD:UserComment",

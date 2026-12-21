@@ -31,7 +31,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable, Dict, List, NoReturn, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, NoReturn, Optional, Tuple
 
 
 def _configure_stdio_encoding() -> None:
@@ -93,13 +93,16 @@ SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".tif", ".tiff"}
 METADATA_FILENAMES = ["film-metadata.yaml", "film-metadata.yml", "film-metadata.ini"]
 DEFAULT_SCANNER_THRESHOLD = "2015-01-01"
 
-# Backups (format 2, since 1.1.0): one small JSON per image, holding only the
-# tags this script manages, stored OUTSIDE the photo library under a single
+# Backups (format 2 and 3, since 1.1.0): one small JSON per image, holding only
+# the tags this script manages, stored OUTSIDE the photo library under a single
 # root that mirrors the image's path:
 #   <backup root>\D\2017\170401_Film4\05000001.jpg.fmi-backup.json
 BACKUP_SUFFIX = ".fmi-backup.json"
 BACKUP_FORMAT = "film-metadata-injector-backup"
-BACKUP_FORMAT_VERSION = 2
+# 2: 1.1.0-dev1. 3: 1.1.0-dev2, which manages more date tags (see
+# _TAGS_SINCE_FORMAT_3). A file of format 2 is read as it is, and saved as 3
+# when it gets a new entry.
+BACKUP_FORMAT_VERSION = 3
 DEFAULT_BACKUP_ROOT = Path.home() / "film-metadata-injector-backups"
 
 # Format 1 (v1.0.0): a full metadata dump per image inside the roll folder.
@@ -116,10 +119,16 @@ MANAGED_TAGS: Dict[str, str] = {
     "EXIF:LensModel": "-EXIF:LensModel=",
     "EXIF:DateTimeOriginal": "-EXIF:DateTimeOriginal=",
     "EXIF:CreateDate": "-EXIF:CreateDate=",
+    "EXIF:SubSecTimeOriginal": "-EXIF:SubSecTimeOriginal=",
+    "EXIF:OffsetTimeOriginal": "-EXIF:OffsetTimeOriginal=",
+    "EXIF:SubSecTimeDigitized": "-EXIF:SubSecTimeDigitized=",
+    "EXIF:OffsetTimeDigitized": "-EXIF:OffsetTimeDigitized=",
     "EXIF:UserComment": "-EXIF:UserComment=",
     "IPTC:Keywords": "-IPTC:Keywords=",
     "XMP:Subject": "-XMP-dc:Subject=",
     "XMP:DateTimeDigitized": "-XMP-exif:DateTimeDigitized=",
+    "XMP:DateTimeOriginal": "-XMP-exif:DateTimeOriginal=",
+    "XMP:DateCreated": "-XMP-photoshop:DateCreated=",
 }
 
 # What the backup and the restore read: the managed tags in every group they
@@ -132,14 +141,31 @@ SNAPSHOT_READ_ARGS: List[str] = [
     "-EXIF:LensModel",
     "-EXIF:DateTimeOriginal",
     "-EXIF:CreateDate",
+    "-EXIF:SubSecTimeOriginal",
+    "-EXIF:OffsetTimeOriginal",
+    "-EXIF:SubSecTimeDigitized",
+    "-EXIF:OffsetTimeDigitized",
     "-EXIF:UserComment",
     "-IPTC:Keywords",
     "-XMP-dc:Subject",
     "-XMP-exif:DateTimeDigitized",
+    "-XMP-exif:DateTimeOriginal",
+    "-XMP-photoshop:DateCreated",
     "-XMP-x:XMPToolkit",
     "-IPTC:ApplicationRecordVersion",
     "-IPTC:EnvelopeRecordVersion",
 ]
+
+# The tags of the list above that a backup of format 2 never holds: not
+# finding them there says nothing about the file.
+_TAGS_SINCE_FORMAT_3 = re.compile(
+    r"^(?!XMP-|IPTC).*:(SubSecTime|OffsetTime)(Original|Digitized)$"
+    r"|^XMP-exif:DateTimeOriginal$|^XMP-photoshop:DateCreated$"
+)
+
+# Read together with the snapshot but never written nor stored: a file that
+# has one of these was made by a camera, not by a scanner.
+CAMERA_TAGS: List[str] = ["ExifIFD:ExposureTime", "ExifIFD:FNumber"]
 
 # The side-effect tags above (family-1 name -> the block they belong to).
 # ExifTool sets them by itself when it rewrites XMP or IPTC: XMPToolkit gets
@@ -1192,6 +1218,8 @@ def metadata_layout(path: Path) -> Tuple[str, List[Tuple[str, str]]]:
     """
     with open(path, "rb") as f:
         head = f.read(16)
+        if head[:4] in (b"II+\0", b"MM\0+"):
+            raise LayoutRefused("it is a BigTIFF, which ExifTool cannot write")
         if head[:2] in (b"II", b"MM") and len(head) >= 8:
             try:
                 return "tiff", _tiff_layout(f, head)
@@ -1339,11 +1367,49 @@ def tiff_pixel_hash(path: Path) -> str:
         raise PixelHashError(f"{type(exc).__name__}: {exc}")
 
 
-def snapshot_from_json(entry: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
+def tiff_pixel_problem(path: Path) -> Optional[str]:
+    """
+    Why tiff_pixel_hash would not work for this TIFF, as far as its header
+    tells (None if it looks fine): a module or a codec is missing, or the
+    file is cut. The pixels are read only if the image data seems to run past
+    the end of the file, so the dry run can ask this of every TIFF; damage
+    inside compressed data shows only at the write.
+    """
+    try:
+        import tifffile
+    except ImportError as exc:
+        return f"{exc.name or exc} is not installed (pip install tifffile imagecodecs)"
+    try:
+        size = path.stat().st_size
+        with tifffile.TiffFile(str(path)) as tif:
+            page = tif.pages[0]
+            tifffile.TIFF.DECOMPRESSORS[page.compression]  # raises if its codec is missing
+            cut = any(at + n > size for at, n in zip(page.dataoffsets, page.databytecounts))
+    except Exception as exc:  # as in tiff_pixel_hash
+        return f"{type(exc).__name__}: {exc}"
+    if cut:
+        try:
+            tiff_pixel_hash(path)
+        except PixelHashError as exc:
+            return str(exc)
+    return None
+
+
+def _no_pixels_text(img_path: Path, reason: str) -> str:
+    return (
+        f"'{img_path.name}' was not changed: the pixels of its first page cannot be read "
+        f"({reason}). Without them the restore could not recognise this TIFF after a lossless "
+        "recompression (tiff-workflow compress) and could never put it back."
+    )
+
+
+def snapshot_from_json(entry: Dict[str, Any], extra: Tuple[str, ...] = ()) -> Tuple[Dict[str, Any], str]:
     """
     One file's entry of the snapshot read (`-j -a -G1:4 -n -b`, JSONQ) as
     (snapshot, image-data hash). Raises SnapshotError if the tags cannot be
-    put back exactly: the same tag twice in one group, a structure.
+    put back exactly: the same tag twice in one group, a structure. The extra
+    tags (family-1 names) are only looked at, not put back: they come under
+    "@" + name, without these checks.
     """
     entry = dict(entry)
     entry.pop("SourceFile", None)
@@ -1354,12 +1420,17 @@ def snapshot_from_json(entry: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
     # groups: IPTC:X and IPTC2:Copy1:X are two blocks, ExifIFD:X and
     # ExifIFD:Copy1:X are the same tag twice in one group.
     plain: Dict[str, Any] = {}
+    looked_at: Dict[str, Any] = {}
     for key, value in entry.items():
         short = re.sub(r"^([^:]+):Copy\d+:", r"\1:", key)
+        if short in extra:
+            looked_at["@" + short] = value
+            continue
         if short in plain:
             raise SnapshotError(f"{short} occurs more than once in the file (on more than one page?)")
         plain[short] = value
     snapshot = {k: _check_value(k, v) for k, v in plain.items() if v is not None}
+    snapshot.update(looked_at)
     return snapshot, image_hash
 
 
@@ -1427,6 +1498,7 @@ def read_tag_snapshot(
     with_hash: bool = False,
     check_shape: bool = True,
     layout: Optional[Tuple[str, List[Tuple[str, str]]]] = None,
+    extra: Tuple[str, ...] = (),
 ) -> Optional[Dict[str, Any]]:
     """
     The managed tags (and their side-effect tags) of one image, keyed by
@@ -1435,7 +1507,9 @@ def read_tag_snapshot(
     (`-api StructFormat=JSONQ`, so `TRUE` stays `TRUE` and `1.50` stays
     `1.50`), and a value that is not valid UTF-8 as {"base64": <its bytes>}.
     A list tag with one item comes as that item. With with_hash=True the
-    image-data hash is added under IMAGE_HASH_KEY.
+    image-data hash is added under IMAGE_HASH_KEY; the extra tags (family-1
+    names) that the file has are added under "@" + name (see
+    snapshot_from_json).
 
     Returns None (and says why) if the file could not be read, or if it is
     not in a shape whose tags can be put back exactly: its metadata blocks
@@ -1466,19 +1540,20 @@ def read_tag_snapshot(
         args += ["-api", "RequestTags=ImageDataHash", "-ImageDataHash"]
     try:
         result = run_exiftool_with_args_file(
-            [*args, *SNAPSHOT_READ_ARGS, _abs(image_path)], timeout=timeout
+            [*args, *SNAPSHOT_READ_ARGS, *[f"-{t}" for t in extra], _abs(image_path)], timeout=timeout
         )
         data = json.loads(result.stdout, object_pairs_hook=_pairs_no_duplicates)
         if not data or not isinstance(data, list) or not isinstance(data[0], dict):
             return {}
-        snapshot, image_hash = snapshot_from_json(data[0])
+        snapshot, image_hash = snapshot_from_json(data[0], extra)
         problem = iptc2_problem(snapshot, layout)
         if problem:
             raise SnapshotError(problem)
 
         ambiguous = [
             k for k, v in snapshot.items()
-            if any(item.startswith("base64:") for item in (v if isinstance(v, list) else [v]))
+            if not k.startswith("@")
+            and any(item.startswith("base64:") for item in (v if isinstance(v, list) else [v]))
         ]
         if ambiguous:
             flags = _binary_flags(image_path, ambiguous, timeout)
@@ -1541,11 +1616,15 @@ def _valid_tags(tags: Any) -> bool:
 
 
 def _load_backup(path: Path) -> Optional[Dict[str, Any]]:
-    """Read a format-2 backup. None if there is none; BackupError if it is unusable."""
+    """Read a backup of format 2 or 3. None if there is none; BackupError if it is unusable."""
     if not path.exists():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        # The analysis reads it without the image's lock, so another run may be
+        # replacing or removing it at this moment.
+        data = json.loads(_retry_busy(lambda: path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError) as exc:
         raise BackupError(f"Cannot read backup '{path}': {exc}")
     damaged = BackupError(f"Damaged or unknown backup file: '{path}'")
@@ -1601,7 +1680,7 @@ def _save_backup(path: Path, data: Dict[str, Any]) -> None:
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        _retry_busy(lambda: os.replace(tmp, path))  # the analysis of another run may be reading it
     except BaseException:
         try:
             tmp.unlink()
@@ -1671,9 +1750,15 @@ _COMMAND_TARGETS: Dict[str, str] = {
     "-EXIF:LensModel": "ExifIFD:LensModel",
     "-EXIF:DateTimeOriginal": "ExifIFD:DateTimeOriginal",
     "-EXIF:CreateDate": "ExifIFD:CreateDate",
+    "-EXIF:SubSecTimeOriginal=": "ExifIFD:SubSecTimeOriginal",
+    "-EXIF:OffsetTimeOriginal=": "ExifIFD:OffsetTimeOriginal",
+    "-EXIF:SubSecTimeDigitized": "ExifIFD:SubSecTimeDigitized",
+    "-EXIF:OffsetTimeDigitized": "ExifIFD:OffsetTimeDigitized",
     "-EXIF:UserComment": "ExifIFD:UserComment",
     "-XMP-exif:DateTimeDigitized": "XMP-exif:DateTimeDigitized",
     "-XMP-exif:DateTimeDigitized=": "XMP-exif:DateTimeDigitized",
+    "-XMP-exif:DateTimeOriginal": "XMP-exif:DateTimeOriginal",
+    "-XMP-photoshop:DateCreated": "XMP-photoshop:DateCreated",
     "-IPTC:Keywords=": "IPTC:Keywords",
     "-XMP-dc:Subject=": "XMP-dc:Subject",
     "-Keywords+=": "IPTC:Keywords",
@@ -1688,13 +1773,15 @@ def intended_values(
     What a run means to leave in each tag it writes (None = deleted),
     worked out from the commands the way ExifTool applies them: in a list
     tag the first assignment replaces the list and the next ones add to it.
+    Raises ValueError for a command that is not in _COMMAND_TARGETS: the
+    backup would not know what it changes, so nothing may be written.
     """
     state: Dict[str, List[Any]] = {}
     replaced: set = set()
     for field, _, new_val, _ in commands:
         tag = _COMMAND_TARGETS.get(field)
         if tag is None:
-            continue
+            raise ValueError(f"{field!r} writes a tag that the backup does not cover")
         current = state.get(tag, _items(before.get(tag)))
         if field.endswith("+="):
             state[tag] = current + [new_val]
@@ -1712,6 +1799,26 @@ def _block(tag: str) -> str:
     if tag.startswith("XMP-"):
         return "XMP-"
     return "IPTC:" if tag.startswith("IPTC:") or _is_further_iptc(tag) else "EXIF"
+
+
+def restore_problem(before: Dict[str, Any], intended: Dict[str, Any]) -> Optional[str]:
+    """
+    Why the run may not write these values: it would change a tag whose value
+    now cannot be put back exactly (None if every one can).
+    """
+    changed = [tag for tag, value in intended.items() if value != before.get(tag)]
+    not_text = [t for t in changed if _is_binary(before.get(t)) and t not in BINARY_RESTORABLE]
+    # A side-effect tag of a block the run rewrites changes with it, and must
+    # come back exactly too (e.g. an XMPToolkit that is not UTF-8 cannot).
+    blocks = {_block(t) for t in changed}
+    not_text += [
+        side_tag for side_tag, prefix in SIDE_EFFECT_TAGS.items()
+        if prefix in blocks and _is_binary(before.get(side_tag))
+    ]
+    if not_text:
+        return (f"the original value of {', '.join(not_text)} is not text (bytes that are not UTF-8), "
+                "and ExifTool could not write it back exactly")
+    return None
 
 
 def _verbatim_iptc(item: Any) -> bool:
@@ -1791,7 +1898,8 @@ def _settle_pending(
     before = entry["before"]
     intended = entry.get("intended")
     if not isinstance(intended, dict):  # entries of the first 1.1.0-dev1 build
-        return (None if current == before else dict(current)), []
+        known = {t: v for t, v in current.items() if t in before or not _TAGS_SINCE_FORMAT_3.match(t)}
+        return (None if known == before else known), []
     after = dict(before)
     landed_blocks = set()
     unsure: List[str] = []
@@ -1873,6 +1981,7 @@ def backup_and_apply(
     commands: List[Tuple[str, str, str, str]],
     backup_root: Path,
     timeout: int = 60,
+    analysed: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Back up the managed tags of one image, write the new values, and record
@@ -1887,11 +1996,15 @@ def backup_and_apply(
     The first entry always holds the true original. A run that did not change
     the file leaves no entry, so --restore never touches a file this tool did
     not change. The whole step holds the image's lock (see _image_lock).
+
+    analysed: the tags the commands were worked out from (analyse_image). If
+    the file no longer holds them, another program or another run changed it
+    in between, and it is not written.
     """
     bpath = backup_path_for(img_path, backup_root)
     try:
         with _image_lock(bpath):
-            return _backup_and_apply_locked(img_path, commands, bpath, timeout)
+            return _backup_and_apply_locked(img_path, commands, bpath, timeout, analysed)
     except BackupBusy as exc:
         logger.error(f"'{img_path.name}' was not changed: {exc}.")
         return FAILED
@@ -1974,8 +2087,12 @@ def _remove_quietly(path: Path, stale: bool = False) -> bool:
         return False
 
 
-def _drop_entry(record: Dict[str, Any], entry: Dict[str, Any], bpath: Path) -> None:
-    """Remove this run's own entry (and only that one): the file was not changed."""
+def _drop_entry(record: Dict[str, Any], entry: Dict[str, Any], bpath: Path, format_version: int) -> None:
+    """
+    Remove this run's own entry (and only that one): the file was not changed.
+    format_version: the one the record had before that entry.
+    """
+    record["format_version"] = format_version
     record["entries"] = [e for e in record["entries"] if e.get("run_id") != entry["run_id"]]
     try:
         if not record["entries"]:
@@ -1994,6 +2111,7 @@ def _backup_and_apply_locked(
     commands: List[Tuple[str, str, str, str]],
     bpath: Path,
     timeout: int,
+    analysed: Optional[Dict[str, Any]] = None,
 ) -> str:
     try:
         record = _load_backup(bpath)
@@ -2028,24 +2146,17 @@ def _backup_and_apply_locked(
         logger.error(f"'{img_path.name}' was not changed: its tags could not be read for the backup.")
         return FAILED
     image_hash = before.pop(IMAGE_HASH_KEY, "")
+    if analysed is not None and before != analysed:
+        logger.error(
+            f"'{img_path.name}' was not changed: another program or another run changed its tags "
+            "after this run analysed it. Run again."
+        )
+        return FAILED
 
     intended = intended_values(before, commands)
-    blocked = [
-        tag for tag, value in intended.items()
-        if value != before.get(tag) and _is_binary(before.get(tag)) and tag not in BINARY_RESTORABLE
-    ]
-    # A side-effect tag of a block the run rewrites changes with it, and must
-    # come back exactly too (e.g. an XMPToolkit that is not UTF-8 cannot).
-    changed_blocks = {_block(t) for t, v in intended.items() if v != before.get(t)}
-    blocked += [
-        side_tag for side_tag, prefix in SIDE_EFFECT_TAGS.items()
-        if prefix in changed_blocks and _is_binary(before.get(side_tag))
-    ]
-    if blocked:
-        logger.error(
-            f"'{img_path.name}' was not changed: the original value of {', '.join(blocked)} is not "
-            "text (bytes that are not UTF-8), and ExifTool could not write it back exactly."
-        )
+    problem = restore_problem(before, intended)
+    if problem:
+        logger.error(f"'{img_path.name}' was not changed: {problem}.")
         return FAILED
 
     # A TIFF is recognised by its pixels too (see tiff_pixel_hash). Without
@@ -2056,11 +2167,7 @@ def _backup_and_apply_locked(
         try:
             pixel_hash = tiff_pixel_hash(img_path)
         except PixelHashError as exc:
-            logger.error(
-                f"'{img_path.name}' was not changed: the pixels of its first page cannot be read "
-                f"({exc}). Without them the restore could not recognise this TIFF after a lossless "
-                "recompression (tiff-workflow compress) and could never put it back."
-            )
+            logger.error(_no_pixels_text(img_path, str(exc)))
             return FAILED
 
     if record is None:
@@ -2095,7 +2202,9 @@ def _backup_and_apply_locked(
         "before": before,
         "intended": intended,
     }
+    old_version = record["format_version"]
     record["entries"].append(entry)
+    record["format_version"] = BACKUP_FORMAT_VERSION
     try:
         _save_backup(bpath, record)
     except OSError as exc:
@@ -2110,17 +2219,16 @@ def _backup_and_apply_locked(
         mtime_ns = img_path.stat().st_mtime_ns
     except OSError as exc:
         logger.error(f"Cannot stat '{img_path}': {exc}")
-        _drop_entry(record, entry, bpath)
+        _drop_entry(record, entry, bpath, old_version)
         return FAILED
     if not commands:
-        _drop_entry(record, entry, bpath)
+        _drop_entry(record, entry, bpath, old_version)
         return UNCHANGED
     result = apply_exif_commands(img_path, commands, timeout, out_path=tmp)
     ok = bool(result)
     minor, warnings = exiftool_warnings(getattr(result, "stderr", None) or "")
     for line in minor:
         logger.debug(f"{img_path.name}: {line}")
-    problem: Optional[str] = None
     after: Optional[Dict[str, Any]] = None
     if ok and not tmp.exists():
         # ExifTool's -o always writes its output: if it is not where it was
@@ -2163,7 +2271,7 @@ def _backup_and_apply_locked(
     if not ok or problem or after is None or after == before:
         # The image was not replaced: it is exactly as it was.
         _remove_quietly(tmp)
-        _drop_entry(record, entry, bpath)
+        _drop_entry(record, entry, bpath, old_version)
         return UNCHANGED if ok and not problem else FAILED
     try:
         replace_with_side_file(tmp, img_path, mtime_ns)
@@ -2173,7 +2281,7 @@ def _backup_and_apply_locked(
             "another program may be holding it open."
         )
         _remove_quietly(tmp)
-        _drop_entry(record, entry, bpath)
+        _drop_entry(record, entry, bpath, old_version)
         return FAILED
 
     try:
@@ -2197,7 +2305,7 @@ def _plan_backup_restore(
     same_image: Callable[[Dict[str, Any]], Optional[bool]],
 ) -> Tuple[Dict[str, Any], List[str], List[str], List[str], Optional[str]]:
     """
-    What to write to undo the runs recorded in a format-2 backup.
+    What to write to undo the runs recorded in a backup.
 
     Returns (targets, left, undone, unsure, refusal): targets maps a family-1
     tag to the value it must get back (None = delete it); left lists the tags
@@ -2299,6 +2407,34 @@ def _plan_backup_restore(
         elif target != current.get(tag):
             targets[tag] = target
     return targets, left, sorted(set(undone)), unsure_left, None
+
+
+def own_tags(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    What the backup says about the values in the file now, as (own,
+    changed_since). own: the tags that hold a value this tool wrote - exactly
+    those a --restore would put back now, with the value they would get.
+    changed_since: the tags another program changed after this tool wrote
+    them, with the value the tool wrote. A tag in neither holds a value this
+    tool did not write (or there is no backup that says so).
+
+    Whether the runs were made on this very image is not asked: for a file
+    renamed onto another's name the values differ from what the runs wrote,
+    so its tags come out as changed_since, the careful side.
+    """
+    if record is None:
+        return {}, {}
+    targets, left, _, _, _ = _plan_backup_restore(record, snapshot, lambda entry: None)
+
+    def wrote(tag: str) -> Any:
+        for entry in reversed(record["entries"]):
+            if entry.get("action") == "inject":
+                values = entry.get("after") if isinstance(entry.get("after"), dict) else entry.get("intended")
+                return (values or {}).get(tag)
+        return None
+
+    return ({tag: value for tag, value in targets.items() if tag not in SIDE_EFFECT_TAGS},
+            {tag: wrote(tag) for tag in left if tag not in SIDE_EFFECT_TAGS})
 
 
 def _plan_legacy_restore(
@@ -2554,6 +2690,7 @@ def _restore_image_locked(
     def record_restore(after: Dict[str, Any]) -> None:
         if record is None or backup_file is None or not undone:
             return
+        record["format_version"] = BACKUP_FORMAT_VERSION
         record["entries"].append({
             "action": "restore",
             "time": _now(),
@@ -2722,6 +2859,7 @@ def _restore_image_locked(
                 "left": [],
             }
             record["entries"].append(failed_entry)
+            record["format_version"] = BACKUP_FORMAT_VERSION
             try:
                 _save_backup(backup_file, record)
             except OSError as exc:
@@ -2970,21 +3108,69 @@ def _print_plain_table(changes: List[Tuple[Path, str, str, str, str]]) -> None:
 # ---------------------------------------------------------------------------
 # Folder processing
 # ---------------------------------------------------------------------------
-def process_one_image(
+class AnalysisOptions(NamedTuple):
+    """The command-line choices that decide what is written to an image."""
+
+    dedup_mode: str = "normalize"
+    cleanup_xmp_dtd: bool = False
+    timeout: int = 60
+
+
+ANALYSED, ANALYSIS_FAILED = "analysed", "failed"
+
+
+class Analysis(NamedTuple):
+    """
+    What a run would do to one image: the commands (none: nothing to change)
+    and the tags they were worked out from (see backup_and_apply), or the
+    status ANALYSIS_FAILED (the reason has been logged).
+    """
+
+    status: str
+    commands: List[Tuple[str, str, str, str]]
+    snapshot: Dict[str, Any]
+
+
+def analyse_image(
     img_path: Path,
     metadata: Dict[str, Any],
     threshold: datetime.date,
-    dedup_mode: str = "normalize",
-    timeout: int = 60,
-    cleanup_xmp_dtd: bool = False,
-) -> Tuple[Path, Optional[List[Tuple[str, str, str, str]]]]:
-    """Process a single image and return its commands (None if EXIF read failed)."""
-    current_exif = get_exif_data(img_path, timeout)
+    backup_root: Path,
+    options: AnalysisOptions = AnalysisOptions(),
+) -> Analysis:
+    """
+    Work out what the metadata file changes in one image. Reads only: the
+    image, and its backup if there is one (the backup root is never created
+    here). Everything the run refuses to write is refused here already, as
+    far as it can be told without writing, so the dry run names it.
+    """
+    failed = Analysis(ANALYSIS_FAILED, [], {})
+    snapshot = read_tag_snapshot(img_path, options.timeout)
+    if snapshot is None:
+        return failed  # read_tag_snapshot said why
+    try:
+        own_tags(_load_backup(backup_path_for(img_path, backup_root)), snapshot)
+    except BackupError as exc:
+        logger.error(f"{exc}. '{img_path.name}' was not changed; fix or move that file first.")
+        return failed
+    # Read after the snapshot: if the file changes in between, the snapshot no
+    # longer matches it and backup_and_apply refuses it.
+    current_exif = get_exif_data(img_path, options.timeout)
     if current_exif is None:
         logger.warning(f"Skipping '{img_path}' due to EXIF read failure.")
-        return img_path, None
-    commands = build_exif_commands(metadata, current_exif, threshold, dedup_mode, cleanup_xmp_dtd)
-    return img_path, commands
+        return failed
+    commands = build_exif_commands(metadata, current_exif, threshold, options.dedup_mode, options.cleanup_xmp_dtd)
+    if commands:
+        problem = restore_problem(snapshot, intended_values(snapshot, commands))
+        if problem:
+            logger.error(f"'{img_path.name}' was not changed: {problem}.")
+            return failed
+        if img_path.suffix.lower() in (".tif", ".tiff"):
+            problem = tiff_pixel_problem(img_path)
+            if problem:
+                logger.error(_no_pixels_text(img_path, problem))
+                return failed
+    return Analysis(ANALYSED, commands, snapshot)
 
 
 def process_folder(
@@ -3024,46 +3210,26 @@ def process_folder(
             "over mixed folders."
         )
 
-    all_changes: List[Tuple[Path, str, str, str, str]] = []
-    cached_results: Dict[Path, List[Tuple[str, str, str, str]]] = {}
-    failed_count = 0
-
     # Phase 1: Analysis (parallel if workers > 1)
+    options = AnalysisOptions(dedup_mode, cleanup_xmp_dtd, timeout)
+
+    def analyse(img_path: Path) -> Analysis:
+        try:
+            return analyse_image(img_path, metadata, threshold, backup_root, options)
+        except Exception as exc:  # one bad file must not stop the folder
+            logger.error(f"Failed to analyze {img_path}: {exc}")
+            return Analysis(ANALYSIS_FAILED, [], {})
+
     if workers > 1 and len(images) > 1:
         logger.info(f"Analyzing with {workers} parallel workers...")
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = {
-                ex.submit(process_one_image, img, metadata, threshold, dedup_mode, timeout, cleanup_xmp_dtd): img
-                for img in images
-            }
-            for fut in as_completed(futures):
-                try:
-                    img_path, commands = fut.result()
-                    if commands is None:
-                        failed_count += 1
-                        continue
-                    if commands:
-                        cached_results[img_path] = commands
-                        for field, current, new_val, desc in commands:
-                            all_changes.append((img_path, field, current, new_val, desc))
-                except Exception as exc:
-                    img_path = futures[fut]
-                    logger.error(f"Failed to analyze {img_path}: {exc}")
-                    failed_count += 1
+            analyses = list(ex.map(analyse, images))
     else:
-        for img_path in images:
-            try:
-                _, commands = process_one_image(img_path, metadata, threshold, dedup_mode, timeout, cleanup_xmp_dtd)
-                if commands is None:
-                    failed_count += 1
-                    continue
-                if commands:
-                    cached_results[img_path] = commands
-                    for field, current, new_val, desc in commands:
-                        all_changes.append((img_path, field, current, new_val, desc))
-            except Exception as exc:
-                logger.error(f"Failed to analyze {img_path}: {exc}")
-                failed_count += 1
+        analyses = [analyse(img_path) for img_path in images]
+
+    failed_count = sum(a.status == ANALYSIS_FAILED for a in analyses)
+    images_to_apply = {img_path: a for img_path, a in zip(images, analyses) if a.commands}
+    all_changes = [(img_path, *command) for img_path, a in images_to_apply.items() for command in a.commands]
 
     if not all_changes:
         logger.info(f"No changes needed in: {folder}")
@@ -3073,19 +3239,18 @@ def process_folder(
 
     if not apply:
         logger.info("Dry-run mode. Use --apply to execute changes.")
-        return len(cached_results), failed_count
+        return len(images_to_apply), failed_count
 
     # Phase 2: back up each image's managed tags, write, record what was written.
     # Done per image, so no image is ever written without its own backup.
-    images_to_apply = cached_results
     logger.info(f"Backups of the managed tags go to: {backup_root}")
     modified_count = 0
     if workers > 1 and len(images_to_apply) > 1:
         logger.info(f"Applying with {workers} parallel workers...")
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futures = {
-                ex.submit(backup_and_apply, img_path, commands, backup_root, timeout): img_path
-                for img_path, commands in images_to_apply.items()
+                ex.submit(backup_and_apply, img_path, a.commands, backup_root, timeout, a.snapshot): img_path
+                for img_path, a in images_to_apply.items()
             }
             for fut in as_completed(futures):
                 try:
@@ -3103,9 +3268,9 @@ def process_folder(
                     logger.error(f"Failed to apply {img_path}: {exc}")
                     failed_count += 1
     else:
-        for img_path, commands in images_to_apply.items():
+        for img_path, a in images_to_apply.items():
             try:
-                result = backup_and_apply(img_path, commands, backup_root, timeout)
+                result = backup_and_apply(img_path, a.commands, backup_root, timeout, a.snapshot)
                 if result == APPLIED:
                     modified_count += 1
                     logger.info(f"Applied: {img_path.name}")
