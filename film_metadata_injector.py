@@ -26,7 +26,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -91,7 +90,6 @@ __version__ = "1.1.0-dev1"
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".tif", ".tiff"}
 METADATA_FILENAMES = ["film-metadata.yaml", "film-metadata.yml", "film-metadata.ini"]
-DEFAULT_SCANNER_THRESHOLD = "2015-01-01"
 
 # Backups (format 2 and 3, since 1.1.0): one small JSON per image, holding only
 # the tags this script manages, stored OUTSIDE the photo library under a single
@@ -273,6 +271,54 @@ def to_exif_datetime(date_str: str) -> str:
     return parsed.strftime("%Y:%m:%d %H:%M:%S")
 
 
+def is_blank_date(value: Any) -> bool:
+    """
+    No date at all: absent, empty, spaces, zeros, or the Frontier's
+    "    :  :     :  :  " - a value without any digit from 1 to 9.
+    """
+    return value is None or (isinstance(value, str) and re.search(r"[1-9]", value) is None)
+
+
+def exif_datetime_of(date_raw: str) -> str:
+    """A date of the metadata file as EXIF holds it: YYYY:MM:DD HH:MM:SS, nothing after the seconds."""
+    text = to_exif_datetime(date_raw)
+    if len(text) > 19:
+        logger.warning(f"The fraction of a second in '{date_raw}' is not written (EXIF dates have none).")
+    return text[:19]
+
+
+def has_time(date_raw: str) -> bool:
+    return re.search(r"\d[T\s]\d{2}:\d{2}", date_raw) is not None
+
+
+def frame_datetime(date_raw: str, index: int) -> str:
+    """
+    The date of one frame: the metadata file's date as it is if it has a
+    time, else midnight plus one second per frame (index: the image's place
+    in the folder by name, from 0), so that programs that sort by capture
+    time show the roll in its order.
+    """
+    text = exif_datetime_of(date_raw)
+    if has_time(date_raw):
+        return text
+    start = datetime.datetime.strptime(text, "%Y:%m:%d %H:%M:%S")
+    return (start + datetime.timedelta(seconds=index)).strftime("%Y:%m:%d %H:%M:%S")
+
+
+def _old_date(value: Any) -> Optional[Tuple[str, str]]:
+    """
+    A date found in the file, as (what EXIF CreateDate holds, what XMP holds:
+    with the fraction and the time zone, if the text has them). None if it is
+    not a date.
+    """
+    if not isinstance(value, str) or parse_date(value) is None:
+        return None
+    text = (value[:10].replace("-", ":") + value[10:]).replace("T", " ")
+    if len(text) == 10:
+        text += " 00:00:00"
+    return text[:19], re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", text)
+
+
 # ---------------------------------------------------------------------------
 # Utilities
 # ---------------------------------------------------------------------------
@@ -300,6 +346,7 @@ def run_exiftool_with_args_file(args: List[str], timeout: int = 60) -> subproces
         input=("\n".join(lines) + "\n").encode("utf-8"),
         capture_output=True,
         timeout=timeout,
+        check=False,
     )
     stdout, stderr = (
         out.decode("utf-8", errors="replace").replace("\r\n", "\n") for out in (raw.stdout, raw.stderr)
@@ -354,44 +401,6 @@ def check_exiftool() -> None:
         error_exit(f"Error running ExifTool: {exc}")
     except subprocess.TimeoutExpired:
         error_exit("ExifTool did not respond in time.")
-
-
-# Module-level cache for is_scanner_trash results within a single run.
-# Read and written from worker threads, hence the lock.
-_scanner_trash_cache: Dict[Tuple[str, str], bool] = {}
-_scanner_trash_lock = threading.Lock()
-
-
-def is_scanner_trash(date_str: str, threshold: datetime.date) -> bool:
-    """
-    Determine whether a scanner date is garbage (too old to be real).
-    Returns True if the date is earlier than the threshold.
-    Returns False for unparseable dates (conservative: don't touch what we don't understand).
-    Results are cached per (date_str, threshold) to avoid duplicate logging.
-    """
-    cache_key = (date_str, threshold.isoformat())
-    with _scanner_trash_lock:
-        if cache_key in _scanner_trash_cache:
-            return _scanner_trash_cache[cache_key]
-
-        # Explicitly treat all-zero dates (common scanner sentinel) as garbage
-        if re.match(r"^0000[-:]00[-:]00", date_str):
-            logger.debug(f"All-zero date '{date_str}' treated as scanner garbage.")
-            _scanner_trash_cache[cache_key] = True
-            return True
-
-        parsed = parse_date(date_str)
-        if parsed is None:
-            logger.warning(
-                f"Unparseable date '{date_str}', treating as unknown (not garbage). "
-                "If this is a scanner date that should be overwritten, check the format."
-            )
-            _scanner_trash_cache[cache_key] = False
-            return False
-
-        result = parsed < threshold
-        _scanner_trash_cache[cache_key] = result
-        return result
 
 
 class MetadataParseError(Exception):
@@ -550,12 +559,12 @@ def get_exif_data(image_path: Path, timeout: int = 60) -> Optional[Dict[str, str
 def build_exif_commands(
     metadata: Dict[str, Any],
     current_exif: Optional[Dict[str, str]],
-    threshold: datetime.date,
+    threshold: Any = None,
     dedup_mode: str = "normalize",
-    cleanup_xmp_dtd: bool = False,
 ) -> List[Tuple[str, str, str, str]]:
     """
-    Build a list of ExifTool commands from the metadata file.
+    Build a list of ExifTool commands from the metadata file: every field but
+    the dates (see date_commands). threshold is no longer used.
     Returns list of tuples: (exif_field, current_value, new_value, description)
     
     Logic:
@@ -633,99 +642,6 @@ def build_exif_commands(
         if not current_lens or str(lens) != current_lens:
             commands.append(("-EXIF:LensModel", current_lens, str(lens), "lens"))
 
-    # --- date -> EXIF:DateTimeOriginal (with scanner logic) ---
-    date_raw = metadata.get("date")
-    date_precision = metadata.get("date_precision", "")
-    has_scan_date = bool(metadata.get("scan_date"))
-    
-    if date_raw and str(date_precision).lower() != "unknown":
-        new_date = to_exif_datetime(str(date_raw))
-        current_dto = current_exif.get("EXIF:DateTimeOriginal", "")
-
-        if current_dto == new_date:
-            # Already exactly what the metadata file asks for - nothing to do.
-            #
-            # This check MUST come before the scanner-garbage test. Analog rolls
-            # are routinely older than the threshold (a roll shot in 1998 with a
-            # 2015 threshold), so on the second run the date we ourselves wrote
-            # would otherwise be re-classified as garbage: the run would never
-            # converge, and the real scanner date parked in CreateDate would be
-            # overwritten with the exposure date.
-            logger.debug("DateTimeOriginal already matches the metadata value.")
-        elif current_dto and is_scanner_trash(current_dto, threshold):
-            # Overwrite DateTimeOriginal
-            commands.append(
-                ("-EXIF:DateTimeOriginal", current_dto, new_date, "date (overwriting scanner garbage)")
-            )
-
-            # Move old date to EXIF:CreateDate / XMP:DateTimeDigitized ONLY if no scan_date in YAML
-            # If scan_date exists, it takes priority (Bug #4 fix)
-            if not has_scan_date:
-                current_dtd = current_exif.get("EXIF:CreateDate", "")
-                if not current_dtd or is_scanner_trash(current_dtd, threshold):
-                    if current_dto != current_dtd and not re.match(r"^0000[-:]00[-:]00", current_dto):
-                        commands.append(
-                            ("-EXIF:CreateDate", current_dtd, current_dto, "scan_date (moved from old garbage)")
-                        )
-                        current_xmp_dtd = current_exif.get("XMP:DateTimeDigitized", "")
-                        commands.append(
-                            ("-XMP-exif:DateTimeDigitized", current_xmp_dtd, current_dto, "scan_date (XMP sync)")
-                        )
-                else:
-                    logger.info(
-                        f"Real DateTimeDigitized preserved ({current_dtd}); not overwriting."
-                    )
-        elif current_dto:
-            # Scanner date looks real; keep it and warn
-            logger.info(
-                f"DateTimeOriginal ({current_dto}) looks real (>= threshold); keeping original. "
-                f"YAML date ({new_date}) not applied."
-            )
-        else:
-            # No existing DateTimeOriginal; write directly
-            commands.append(("-EXIF:DateTimeOriginal", "", new_date, "date"))
-
-    # --- scan_date -> EXIF:CreateDate + XMP:DateTimeDigitized ---
-    scan_date = metadata.get("scan_date")
-    if scan_date:
-        scan_date_exif = to_exif_datetime(str(scan_date))
-        current_dtd = current_exif.get("EXIF:CreateDate", "")
-        current_xmp_dtd = current_exif.get("XMP:DateTimeDigitized", "")
-        # Checked per tag: a mismatch in one is no reason to rewrite the other
-        # with the value it already has (a no-op write that still showed up in
-        # the dry-run table as "2024:03:10 -> 2024:03:10").
-        if scan_date_exif != current_dtd:
-            commands.append(("-EXIF:CreateDate", current_dtd, scan_date_exif, "scan_date"))
-        if scan_date_exif != current_xmp_dtd:
-            commands.append(("-XMP-exif:DateTimeDigitized", current_xmp_dtd, scan_date_exif, "scan_date (XMP sync)"))
-
-    # --- Optional cleanup of legacy XMP DateTimeDigitized ---
-    # NOTE: this is a destructive CLI-only flag; it is never read from the
-    # metadata file, so a YAML/INI value like "cleanup_xmp_dtd: false"
-    # (parsed as a truthy string) cannot trigger accidental deletion.
-    if cleanup_xmp_dtd:
-        # ExifTool applies arguments in order, so a deletion appended after a
-        # write to the same tag wins. Emitting both would delete the value the
-        # scan_date logic just set - the exact EXIF/XMP desync this script
-        # exists to prevent - and the two would fight on every re-run.
-        already_written = any(
-            field.startswith("-XMP-exif:DateTimeDigitized") for field, _, _, _ in commands
-        )
-        current_xmp_dtd = current_exif.get("XMP:DateTimeDigitized", "")
-        if scan_date:
-            # scan_date owns this tag. Checking only `already_written` was not
-            # enough: once the value matches, no write is queued, the cleanup
-            # fires, and the next run puts it back - flapping forever.
-            logger.debug(
-                "Skipping XMP DateTimeDigitized cleanup: scan_date owns that tag."
-            )
-        elif already_written:
-            logger.debug(
-                "Skipping XMP DateTimeDigitized cleanup: this run already writes that tag."
-            )
-        elif current_xmp_dtd:
-            commands.append(("-XMP-exif:DateTimeDigitized=", current_xmp_dtd, "", "cleanup legacy XMP DateTimeDigitized"))
-
     # --- Build comprehensive UserComment ---
     # NOTE: UserComment is rebuilt from scratch on every run. If you remove a
     # field (e.g., 'notes') from the YAML and re-run, it will be deleted from
@@ -793,6 +709,145 @@ def build_exif_commands(
             commands.append(("-Keywords+=", current_exif.get("IPTC:Keywords", ""), film_str, "film (Keywords)"))
             commands.append(("-XMP-dc:Subject+=", current_exif.get("XMP:Subject", ""), film_str, "film (XMP Subject)"))
 
+    return commands
+
+
+class DateRefused(Exception):
+    """The dates of a file are in a state the date rules do not cover; it must not be written."""
+
+
+# The date tags, by the name they have in the snapshot.
+_DTO, _CREATE = "ExifIFD:DateTimeOriginal", "ExifIFD:CreateDate"
+_SUBSEC_O, _OFFSET_O = "ExifIFD:SubSecTimeOriginal", "ExifIFD:OffsetTimeOriginal"
+_SUBSEC_D, _OFFSET_D = "ExifIFD:SubSecTimeDigitized", "ExifIFD:OffsetTimeDigitized"
+_XMP_DTD = "XMP-exif:DateTimeDigitized"
+_XMP_DATE_COPIES = ("XMP-exif:DateTimeOriginal", "XMP-photoshop:DateCreated")
+_EXIF_DATE_NAMES = {t.partition(":")[2] for t in (_DTO, _CREATE, _SUBSEC_O, _OFFSET_O, _SUBSEC_D, _OFFSET_D)}
+
+
+def date_commands(
+    snapshot: Dict[str, Any],
+    own: Dict[str, Any],
+    changed_since: Dict[str, Any],
+    metadata: Dict[str, Any],
+    index: int,
+    cleanup_xmp_dtd: bool = False,
+    name: str = "",
+) -> List[Tuple[str, str, str, str]]:
+    """
+    The date commands of one image (tuples as in build_exif_commands).
+
+    The file is a scan, so the roll's date goes into DateTimeOriginal
+    whatever the scanner left there; index gives the frame its second (see
+    frame_datetime). own / changed_since say which values this tool wrote
+    (own_tags). In this order:
+
+    - the metadata file has no date (or date_precision: unknown): no date tag
+      is touched (scan_date apart);
+    - the date is already there: nothing to write;
+    - a blank date (is_blank_date): replaced, and never moved anywhere;
+    - a date this tool wrote: kept if it is the same day and the metadata
+      file gives no time (a frame added to the roll later must not rewrite
+      the others), else replaced;
+    - a date this tool wrote and another program changed: left, with a warning;
+    - any other date: replaced, and moved to CreateDate and
+      XMP-exif:DateTimeDigitized if CreateDate is blank and there is no
+      scan_date;
+    - any other text: DateRefused.
+
+    Whenever DateTimeOriginal then holds the tool's date, what would
+    contradict it goes too: its fraction of a second and time zone are
+    deleted (moved, if the date is moved), and the XMP copies of the date are
+    set to it where the file has them.
+    """
+    commands: List[Tuple[str, str, str, str]] = []
+
+    def put(tag: str, value: Optional[str], description: str) -> None:
+        """Write a tag, or delete it (None), unless it already is so."""
+        current = snapshot.get(tag)
+        if current != value:
+            field = "-" + tag.replace("ExifIFD:", "EXIF:") + ("=" if value is None else "")
+            commands.append((field, "" if current is None else str(current), value or "", description))
+
+    date_raw = str(metadata.get("date") or "")
+    if str(metadata.get("date_precision") or "").strip().lower() == "unknown":
+        date_raw = ""
+    scan_date = str(metadata.get("scan_date") or "")
+    if date_raw or scan_date:
+        elsewhere = sorted(
+            t for t in snapshot
+            if t.partition(":")[2] in _EXIF_DATE_NAMES and not t.startswith(("ExifIFD:", "XMP-", "IPTC"))
+        )
+        if elsewhere:
+            raise DateRefused(f"it has {', '.join(elsewhere)}: an EXIF date outside the ExifIFD, where this "
+                              "tool does not look for the file's own date")
+
+    present = snapshot.get(_DTO)
+    result: Optional[str] = None  # the tool's date, if DateTimeOriginal holds it after this run
+    moved: Optional[Tuple[str, str]] = None  # the date to move to CreateDate
+    if date_raw:
+        wanted = frame_datetime(date_raw, index)
+        if present == wanted or is_blank_date(present):
+            result = wanted
+        elif _DTO in own:
+            result = present if present[:10] == wanted[:10] and not has_time(date_raw) else wanted
+        elif _DTO in changed_since:
+            logger.warning(
+                f"{name}: DateTimeOriginal was changed by another program after this tool wrote it "
+                f"(now {present!r}, the tool wrote {changed_since[_DTO]!r}); left as it is, "
+                f"{wanted} is not written."
+            )
+        else:
+            old = _old_date(present)
+            if old is None:
+                raise DateRefused(f"its DateTimeOriginal is neither a date nor blank ({present!r})")
+            result = wanted
+            if not scan_date:
+                if is_blank_date(snapshot.get(_CREATE)):
+                    moved = old
+                elif snapshot.get(_CREATE) != old[0]:
+                    logger.info(
+                        f"{name}: DateTimeOriginal ({present}) is replaced; CreateDate already holds "
+                        f"{snapshot.get(_CREATE)} and is kept, so the old date is only in the backup."
+                    )
+        put(_DTO, result if result is not None else present, "date")
+        if result is not None:
+            put(_SUBSEC_O, None, "date (fraction of the old date)")
+            put(_OFFSET_O, None, "date (time zone of the old date)")
+
+    if scan_date:
+        wanted = exif_datetime_of(scan_date)
+        later = [t for t in (_CREATE, _XMP_DTD)
+                 if t in changed_since and not is_blank_date(snapshot.get(t)) and snapshot.get(t) != wanted]
+        if later:
+            logger.warning(
+                f"{name}: {', '.join(later)} was changed by another program after this tool wrote it "
+                f"(now {', '.join(repr(snapshot.get(t)) for t in later)}); left as it is, the scan_date "
+                f"{wanted} is not written."
+            )
+        else:
+            put(_CREATE, wanted, "scan_date")
+            put(_XMP_DTD, wanted, "scan_date (XMP sync)")
+    elif moved:
+        put(_CREATE, moved[0], "scan_date (moved from DateTimeOriginal)")
+        if snapshot.get(_SUBSEC_O):
+            put(_SUBSEC_D, str(snapshot[_SUBSEC_O]), "scan_date (its fraction)")
+        offset = str(snapshot.get(_OFFSET_O) or "")
+        if re.search(r"[0-9A-Za-z]", offset):
+            if not re.match(r"^[+-]\d{2}:\d{2}$", offset):
+                raise DateRefused(f"its OffsetTimeOriginal is not a time zone ({offset!r})")
+            put(_OFFSET_D, offset, "scan_date (its time zone)")
+        if not cleanup_xmp_dtd:
+            put(_XMP_DTD, moved[1], "scan_date (XMP sync)")
+    # A destructive command-line flag; never read from the metadata file. With
+    # a scan_date the tag is the scan_date's.
+    if cleanup_xmp_dtd and not scan_date and snapshot.get(_XMP_DTD):
+        put(_XMP_DTD, None, "cleanup legacy XMP DateTimeDigitized")
+
+    if result is not None:
+        for tag in _XMP_DATE_COPIES:
+            if tag in snapshot:
+                put(tag, result, "date (XMP copy)")
     return commands
 
 
@@ -1801,6 +1856,16 @@ def _block(tag: str) -> str:
     return "IPTC:" if tag.startswith("IPTC:") or _is_further_iptc(tag) else "EXIF"
 
 
+# ExifTool reads any text in these tags, but writes only these forms, also
+# when it is given a raw value (13.59).
+_XMP_DATE_FORM = re.compile(
+    r"^\d{4}(:\d{2}){0,2}$|^\d{4}:\d{2}:\d{2} \d{2}:\d{2}(:\d{2}(\.\d*)?)?(Z|[+-]\d{2}:\d{2})?$")
+_WRITABLE_FORMS = {
+    **{tag: _XMP_DATE_FORM for tag in (_XMP_DTD, *_XMP_DATE_COPIES)},
+    **{tag: re.compile(r"^\d+$") for tag in (_SUBSEC_O, _SUBSEC_D)},
+}
+
+
 def restore_problem(before: Dict[str, Any], intended: Dict[str, Any]) -> Optional[str]:
     """
     Why the run may not write these values: it would change a tag whose value
@@ -1818,6 +1883,11 @@ def restore_problem(before: Dict[str, Any], intended: Dict[str, Any]) -> Optiona
     if not_text:
         return (f"the original value of {', '.join(not_text)} is not text (bytes that are not UTF-8), "
                 "and ExifTool could not write it back exactly")
+    for tag in changed:
+        form = _WRITABLE_FORMS.get(tag)
+        if form and tag in before and not form.match(str(before[tag])):
+            return (f"the original value of {tag} ({before[tag]!r}) is not in a form ExifTool accepts, "
+                    "and ExifTool could not write it back exactly")
     return None
 
 
@@ -2421,20 +2491,36 @@ def own_tags(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any]) -> Tupl
     Whether the runs were made on this very image is not asked: for a file
     renamed onto another's name the values differ from what the runs wrote,
     so its tags come out as changed_since, the careful side.
+
+    The restore's plan names a tag as left only while the newest run is the
+    one that wrote it. A later run that wrote other tags recorded the other
+    program's value as the one it found, so that is looked up here.
     """
     if record is None:
         return {}, {}
     targets, left, _, _, _ = _plan_backup_restore(record, snapshot, lambda entry: None)
 
-    def wrote(tag: str) -> Any:
-        for entry in reversed(record["entries"]):
-            if entry.get("action") == "inject":
-                values = entry.get("after") if isinstance(entry.get("after"), dict) else entry.get("intended")
-                return (values or {}).get(tag)
-        return None
-
+    # The value each tag got from the newest run that changed it, and that no
+    # later restore undid.
+    wrote: Dict[str, Any] = {}
+    for entry in record["entries"]:
+        if entry.get("action") == "restore":
+            if entry.get("status") != "failed":
+                wrote = {tag: value for tag, value in wrote.items() if tag in (entry.get("left") or [])}
+            continue
+        after = entry.get("after")
+        if entry.get("status") == "pending" or not isinstance(after, dict):
+            after, _ = _settle_pending(entry, snapshot)
+        if after is None:
+            continue  # nothing of that interrupted run shows
+        for tag in set(entry["before"]) | set(after):
+            if entry["before"].get(tag) != after.get(tag):
+                wrote[tag] = after.get(tag)
+    changed_since = {tag: wrote.get(tag) for tag in left}
+    changed_since.update({tag: value for tag, value in wrote.items()
+                          if tag not in targets and snapshot.get(tag) != value})
     return ({tag: value for tag, value in targets.items() if tag not in SIDE_EFFECT_TAGS},
-            {tag: wrote(tag) for tag in left if tag not in SIDE_EFFECT_TAGS})
+            {tag: value for tag, value in changed_since.items() if tag not in SIDE_EFFECT_TAGS})
 
 
 def _plan_legacy_restore(
@@ -3113,17 +3199,18 @@ class AnalysisOptions(NamedTuple):
 
     dedup_mode: str = "normalize"
     cleanup_xmp_dtd: bool = False
+    include_camera_files: bool = False
     timeout: int = 60
 
 
-ANALYSED, ANALYSIS_FAILED = "analysed", "failed"
+ANALYSED, SKIPPED, ANALYSIS_FAILED = "analysed", "skipped", "failed"
 
 
 class Analysis(NamedTuple):
     """
     What a run would do to one image: the commands (none: nothing to change)
     and the tags they were worked out from (see backup_and_apply), or the
-    status ANALYSIS_FAILED (the reason has been logged).
+    status SKIPPED or ANALYSIS_FAILED (the reason has been logged).
     """
 
     status: str
@@ -3134,22 +3221,32 @@ class Analysis(NamedTuple):
 def analyse_image(
     img_path: Path,
     metadata: Dict[str, Any],
-    threshold: datetime.date,
+    index: int,
     backup_root: Path,
-    options: AnalysisOptions = AnalysisOptions(),
+    options: AnalysisOptions,
 ) -> Analysis:
     """
     Work out what the metadata file changes in one image. Reads only: the
     image, and its backup if there is one (the backup root is never created
-    here). Everything the run refuses to write is refused here already, as
+    here). index: the image's place in its folder (see frame_datetime).
+    Everything the run refuses to write is refused here already, as
     far as it can be told without writing, so the dry run names it.
     """
     failed = Analysis(ANALYSIS_FAILED, [], {})
-    snapshot = read_tag_snapshot(img_path, options.timeout)
+    snapshot = read_tag_snapshot(img_path, options.timeout, extra=tuple(CAMERA_TAGS))
     if snapshot is None:
         return failed  # read_tag_snapshot said why
+    camera = [t for t in CAMERA_TAGS if "@" + t in snapshot]
+    snapshot = {tag: value for tag, value in snapshot.items() if not tag.startswith("@")}
+    if camera and not options.include_camera_files:
+        logger.warning(
+            f"{img_path.name}: skipped, it was made by a camera, not by a scanner (it has "
+            f"{' and '.join(t.partition(':')[2] for t in camera)}). If it is a scan made with a camera, "
+            "use --include-camera-files."
+        )
+        return Analysis(SKIPPED, [], snapshot)
     try:
-        own_tags(_load_backup(backup_path_for(img_path, backup_root)), snapshot)
+        own, changed_since = own_tags(_load_backup(backup_path_for(img_path, backup_root)), snapshot)
     except BackupError as exc:
         logger.error(f"{exc}. '{img_path.name}' was not changed; fix or move that file first.")
         return failed
@@ -3159,7 +3256,12 @@ def analyse_image(
     if current_exif is None:
         logger.warning(f"Skipping '{img_path}' due to EXIF read failure.")
         return failed
-    commands = build_exif_commands(metadata, current_exif, threshold, options.dedup_mode, options.cleanup_xmp_dtd)
+    try:
+        commands = date_commands(snapshot, own, changed_since, metadata, index, options.cleanup_xmp_dtd, img_path.name)
+    except DateRefused as exc:
+        logger.error(f"'{img_path.name}' was not changed: {exc}.")
+        return failed
+    commands += build_exif_commands(metadata, current_exif, dedup_mode=options.dedup_mode)
     if commands:
         problem = restore_problem(snapshot, intended_values(snapshot, commands))
         if problem:
@@ -3176,23 +3278,24 @@ def analyse_image(
 def process_folder(
     folder: Path,
     metadata: Dict[str, Any],
-    threshold: datetime.date,
     apply: bool,
     workers: int = 1,
     timeout_override: Optional[int] = None,
     dedup_mode: str = "normalize",
     cleanup_xmp_dtd: bool = False,
     backup_root: Path = DEFAULT_BACKUP_ROOT,
-) -> Tuple[int, int]:
+    include_camera_files: bool = False,
+) -> Tuple[int, int, int]:
     """
     Process a single film-roll folder.
-    Returns (modified, failed): images that were (or would be) modified,
-    and images that failed at any stage (read, backup, or apply).
+    Returns (modified, failed, skipped): images that were (or would be)
+    modified, images that failed at any stage (read, backup, or apply), and
+    camera photos left alone.
     """
     images = get_image_files(folder)
     if not images:
         logger.info(f"No images found in: {folder}")
-        return 0, 0
+        return 0, 0, 0
 
     timeout = _compute_timeout(images, timeout_override)
     logger.debug(f"Using ExifTool timeout of {timeout}s for {folder.name}")
@@ -3211,11 +3314,13 @@ def process_folder(
         )
 
     # Phase 1: Analysis (parallel if workers > 1)
-    options = AnalysisOptions(dedup_mode, cleanup_xmp_dtd, timeout)
+    # The place in the folder is fixed here, before any image is read: a file
+    # that fails or is skipped keeps its second.
+    options = AnalysisOptions(dedup_mode, cleanup_xmp_dtd, include_camera_files, timeout)
 
-    def analyse(img_path: Path) -> Analysis:
+    def analyse(index: int, img_path: Path) -> Analysis:
         try:
-            return analyse_image(img_path, metadata, threshold, backup_root, options)
+            return analyse_image(img_path, metadata, index, backup_root, options)
         except Exception as exc:  # one bad file must not stop the folder
             logger.error(f"Failed to analyze {img_path}: {exc}")
             return Analysis(ANALYSIS_FAILED, [], {})
@@ -3223,23 +3328,26 @@ def process_folder(
     if workers > 1 and len(images) > 1:
         logger.info(f"Analyzing with {workers} parallel workers...")
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            analyses = list(ex.map(analyse, images))
+            analyses = list(ex.map(analyse, range(len(images)), images))
     else:
-        analyses = [analyse(img_path) for img_path in images]
+        analyses = [analyse(index, img_path) for index, img_path in enumerate(images)]
 
     failed_count = sum(a.status == ANALYSIS_FAILED for a in analyses)
+    skipped_count = sum(a.status == SKIPPED for a in analyses)
+    if skipped_count:
+        logger.info(f"{skipped_count} image(s) skipped in {folder} (made by a camera).")
     images_to_apply = {img_path: a for img_path, a in zip(images, analyses) if a.commands}
     all_changes = [(img_path, *command) for img_path, a in images_to_apply.items() for command in a.commands]
 
     if not all_changes:
         logger.info(f"No changes needed in: {folder}")
-        return 0, failed_count
+        return 0, failed_count, skipped_count
 
     print_dry_run_table(all_changes)
 
     if not apply:
         logger.info("Dry-run mode. Use --apply to execute changes.")
-        return len(images_to_apply), failed_count
+        return len(images_to_apply), failed_count, skipped_count
 
     # Phase 2: back up each image's managed tags, write, record what was written.
     # Done per image, so no image is ever written without its own backup.
@@ -3282,7 +3390,7 @@ def process_folder(
                 logger.error(f"Failed to apply {img_path}: {exc}")
                 failed_count += 1
 
-    return modified_count, failed_count
+    return modified_count, failed_count, skipped_count
 
 
 # ---------------------------------------------------------------------------
@@ -3333,9 +3441,16 @@ def parse_cli_args() -> argparse.Namespace:
     parser.add_argument(
         "--scanner-threshold",
         type=str,
-        default=DEFAULT_SCANNER_THRESHOLD,
-        help="Date threshold to treat as scanner garbage (YYYY-MM-DD). "
-             f"Default: {DEFAULT_SCANNER_THRESHOLD}",
+        default=None,
+        help="No longer used (accepted so that old commands still run): the roll date "
+             "replaces whatever date the scanner wrote.",
+    )
+    parser.add_argument(
+        "--include-camera-files",
+        action="store_true",
+        help="Also process files made by a camera (they have an ExposureTime or an FNumber). "
+             "By default they are skipped: a camera photo in a roll folder has its own real "
+             "date. Use it for film scanned with a camera.",
     )
     parser.add_argument(
         "--workers",
@@ -3414,16 +3529,10 @@ def main() -> None:
     if not args.path.is_dir():
         error_exit(f"Path is not a directory: {args.path}")
 
-    # Validate threshold
-    threshold = parse_date(args.scanner_threshold)
-    if threshold is None:
-        error_exit(
-            f"Invalid --scanner-threshold: '{args.scanner_threshold}'. "
-            "Use YYYY-MM-DD format."
-        )
-
     # Check dependencies
     logger.info(f"film-metadata-injector {__version__}")
+    if args.scanner_threshold is not None:
+        logger.info("--scanner-threshold is no longer used: the roll date replaces whatever date the scanner wrote.")
     check_exiftool()
 
     backup_root = Path(os.path.abspath(str(args.backup_root.expanduser())))
@@ -3493,6 +3602,7 @@ def main() -> None:
     logger.info(f"Folders found for processing: {len(target_folders)}")
     total_modified = 0
     total_failed = 0
+    total_skipped = 0
 
     for folder, meta_file in target_folders.items():
         logger.info(f"Processing: {folder} (metadata: {meta_file.name})")
@@ -3517,10 +3627,10 @@ def main() -> None:
 
         # One bad folder must not abort the remaining folders of a batch.
         try:
-            modified, failed = process_folder(
-                folder, metadata, threshold, args.apply, args.workers,
+            modified, failed, skipped = process_folder(
+                folder, metadata, args.apply, args.workers,
                 args.timeout, args.dedup_mode, args.cleanup_xmp_dtd,
-                backup_root,
+                backup_root, args.include_camera_files,
             )
         except Exception as exc:
             logger.exception(f"Unexpected error processing {folder}: {exc}")
@@ -3528,9 +3638,12 @@ def main() -> None:
             continue
         total_modified += modified
         total_failed += failed
+        total_skipped += skipped
 
     action = "applied" if args.apply else "detected (dry-run)"
     logger.info(f"Total images {action}: {total_modified}")
+    if total_skipped:
+        logger.warning(f"Total images skipped (made by a camera): {total_skipped}")
     if total_failed:
         logger.error(f"Total images with failures: {total_failed}")
         sys.exit(1)
