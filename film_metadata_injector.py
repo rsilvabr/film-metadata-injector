@@ -2023,39 +2023,22 @@ def restore_problem(before: Dict[str, Any], intended: Dict[str, Any]) -> Optiona
     return None
 
 
-def _verbatim_iptc(item: Any) -> bool:
+def read_back_problem(intended: Dict[str, Any], after: Dict[str, Any], warned: bool = False) -> Optional[str]:
     """
-    An IPTC text ExifTool writes and reads back byte for byte, whatever the
-    block's character set: printable ASCII, 1 to 64 characters, no space at
-    either end. Other values may come back cut (over 64 bytes), recoded
-    (Latin blocks: "?" for what Latin cannot hold) or trimmed.
-    """
-    return (isinstance(item, str) and 0 < len(item) <= IPTC_KEYWORD_LIMIT
-            and all(" " <= c <= "~" for c in item) and item == item.strip())
-
-
-def iptc_read_back_problem(
-    before: Dict[str, Any], intended: Dict[str, Any], after: Dict[str, Any]
-) -> Optional[str]:
-    """
-    Why the run's IPTC values do not read back from ExifTool's new version
-    (None if they do): every IPTC tag the run changes must come back with as
-    many values as the run meant to write, and each value that ExifTool
-    keeps as it is (_verbatim_iptc) must be exactly that value. If not,
-    ExifTool wrote them into a block its reader does not show (a damaged
-    block, a record it reads past), where the backup never saw them and the
-    restore could never take them out.
+    Why a run's values do not read back from ExifTool's new version (None if
+    they do): every tag the run writes must hold exactly what the run meant
+    to write, a list item by item, and a tag it deletes must be gone. If not,
+    ExifTool changed the value (cut it, put "?" for a character), or wrote it
+    into a block its reader does not show (a damaged block, a record it reads
+    past), where the backup never saw it and the restore could never take it
+    out. warned: whether ExifTool gave a warning, which then says why.
     """
     for tag, want in intended.items():
-        if _block(tag) != "IPTC:" or want == before.get(tag):
-            continue
         got = after.get(tag)
-        want_items, got_items = _items(want), _items(got)
-        if len(got_items) != len(want_items) or any(
-            _verbatim_iptc(w) and g != w for w, g in zip(want_items, got_items)
-        ):
-            return (f"the run's {tag} does not read back from it (it reads {got!r}, the run wrote "
-                    f"{want!r}): ExifTool wrote it where its reader does not see it")
+        if got != want:
+            return (f"the run's {tag} does not read back from it (it reads {got!r}, the run wrote {want!r}): "
+                    f"ExifTool did not write it as it is{' (see its warning)' if warned else ''}, or wrote it where "
+                    "its reader does not see it")
     return None
 
 
@@ -2457,7 +2440,7 @@ def _backup_and_apply_locked(
                 problem = "its tags cannot be read back exactly"
             else:
                 problem = (side_file_image_problem(tmp, image_hash, after.pop(IMAGE_HASH_KEY, ""), pixel_hash)
-                           or iptc_read_back_problem(before, intended, after))
+                           or read_back_problem(intended, after, bool(warnings)))
     if problem:
         logger.error(
             f"'{img_path}' was not changed: ExifTool's new version was thrown away because "

@@ -16,7 +16,8 @@ import sys
 import unicodedata
 import unittest
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from shapes import exif_dates  # noqa: E402
@@ -296,6 +297,54 @@ class TestCharset(TextCase):
             result = fmi.backup_and_apply(img, analysis.commands, self.backups, analysed=analysis.snapshot)
         self.assertEqual((result, img.read_bytes()), (fmi.FAILED, raw))
         self.assertIn("run again", logs.output[0])
+
+
+class TestReadBack(TextCase):
+    """Every value a run writes must read back exactly, or the image is not replaced."""
+
+    def write_as(self, img: Path, metadata: Dict[str, str], change: Callable[[str], Optional[str]]) -> str:
+        """A run whose ExifTool gets other arguments than the run gave (None: that one is dropped)."""
+        real = fmi.run_exiftool_with_args_file
+
+        def run(args: Any, timeout: int = 60) -> Any:
+            return real([b for b in map(change, args) if b is not None] if "-o" in args else args, timeout=timeout)
+
+        raw = img.read_bytes()
+        with mock.patch.object(fmi, "run_exiftool_with_args_file", run):
+            counts, log = self.run_here(img.parent, **metadata)
+        self.assertEqual(counts, (0, 1, 0), log)
+        self.assertEqual(img.read_bytes(), raw)
+        self.assertEqual([p.name for p in img.parent.iterdir()], [img.name], "no side file left")
+        self.assertFalse(fmi.backup_path_for(img, self.backups).exists())
+        return log
+
+    def test_a_value_that_does_not_read_back_is_thrown_away(self) -> None:
+        img = self.roll()
+        for i, (wrong, field, reads) in enumerate((
+            (lambda a: a.replace("Gold", "????") if "Subject" in a else a, "XMP-dc:Subject", "Kodak ???? 200"),  # another text
+            (lambda a: a[:-3] if a.startswith("-IPTC:K") else a, "IPTC:Keywords", "Kodak Gold"),  # cut
+            (lambda a: None if a.startswith("-IPTC:") else a, "IPTC:CodedCharacterSet", "None"),  # not written
+            (lambda a: None if "ISO" in a else a, "ExifIFD:ISO", "None"),
+            (lambda a: a + "x" if "Make" in a else a, "IFD0:Make", "Olympusx"),
+        )):
+            with self.subTest(i):
+                log = self.write_as(img, {"film": GOLD, "iso": "200", "camera_make": "Olympus"}, wrong)
+                self.assertRegex(log, f"the run's {field} does not read back from it")
+                self.assertIn(reads, log)
+        self.assertEqual(self.run_here(img.parent, film=GOLD)[0], (1, 0, 0))
+
+    def test_values_exiftool_does_not_keep_as_they_are_still_settle(self) -> None:
+        """White space at the end, line breaks, tabs, odd characters: written once, then nothing to do."""
+        img = self.roll(exif=exif_dates())
+        before = self.dump(img)
+        metadata = {"camera_make": "Nikon ", "camera_model": " F3\t", "film": "a\tb ", "lens": "50mm  f/1.4 \n",
+                    "dev": "C-41 ", "notes": "one\r\ntwo\nthree \u4f0a\u8c46\u6cbc \U0001f39e  $ % @ # \\ \"q\" "}
+        self.assertEqual(self.run_here(img.parent, **metadata)[0], (1, 0, 0))
+        self.assertEqual(self.run_here(img.parent, **metadata)[0], (0, 0, 0))
+        self.assertEqual(self.dump(img)["ExifIFD:UserComment"], "Film: a\tb | Scanner: EPSON | Dev: C-41 | Notes: one two "
+                         "three \u4f0a\u8c46\u6cbc \U0001f39e  $ % @ # \\ \"q\"")
+        self.assertEqual(self.restore_here(img.parent)[0], (1, 0, 1))
+        self.assert_same_file(before, img, "restore")
 
 
 def _charset_test(name: str, file_name: str) -> Any:

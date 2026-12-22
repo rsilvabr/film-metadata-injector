@@ -1815,15 +1815,17 @@ class TestFixPass5HiddenIptc(RestoreTestCase):
         # A record of an unknown type still ends the block (ExifTool refuses to write it).
         self.assertEqual(fmi._irb_resources(irb_record(0x0404, self.KW) + irb_record(0x0404, self.CITY, b"8BIX")),
                          [(0x0404, self.KW)])
-        # The read-back rule: what ExifTool cuts or recodes still counts as read back.
+        # The read-back rule: exactly what the run meant to write, in every tag it writes.
         long_kw, japanese = "F" * 80, "業務用 100"
-        intended = {"IPTC:Keywords": ["Kodak Gold 200", long_kw, japanese], "IFD0:Make": "Olympus"}
-        good = {"IPTC:Keywords": ["Kodak Gold 200", "F" * 64, "??? 100"]}
-        self.assertIsNone(fmi.iptc_read_back_problem({}, intended, good))
-        self.assertIsNone(fmi.iptc_read_back_problem(intended, intended, {}))  # not written by the run
-        for after in ({}, {"IPTC:Keywords": ["Kodak Gold 200", "F" * 64]},
-                      {"IPTC:Keywords": ["Kodak Gold", "F" * 64, "??? 100"]}):
-            self.assertIn("does not read back", fmi.iptc_read_back_problem({}, intended, after))
+        intended = {"IPTC:Keywords": ["Kodak Gold 200", long_kw, japanese], "IFD0:Make": "Olympus", "ExifIFD:ISO": None}
+        good = {"IPTC:Keywords": ["Kodak Gold 200", long_kw, japanese], "IFD0:Make": "Olympus", "IFD0:Model": "x"}
+        self.assertIsNone(fmi.read_back_problem(intended, good))
+        for change in ({"IPTC:Keywords": None}, {"IPTC:Keywords": ["Kodak Gold 200", long_kw]},
+                       {"IPTC:Keywords": ["Kodak Gold 200", "F" * 64, japanese]},
+                       {"IPTC:Keywords": ["Kodak Gold 200", long_kw, "??? 100"]},
+                       {"IPTC:Keywords": [long_kw, "Kodak Gold 200", japanese]},
+                       {"IFD0:Make": "Olympu"}, {"ExifIFD:ISO": "200"}):
+            self.assertIn("does not read back", fmi.read_back_problem(intended, {**good, **change}))
 
 
 class TestFixPass5SideFileImageData(RestoreTestCase):
