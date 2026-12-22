@@ -114,6 +114,21 @@ class TestMetadataFile(IniCase):
             self.assertIn("its Model ('Hi-Matic AF') was set by another program", self.apply(img.parent, ini))
         self.assertEqual(self.tags(img, "IFD0:Model"), ["Hi-Matic AF"])
 
+    def test_N5_a_model_set_by_hand_before_the_camera_came_into_the_file(self) -> None:
+        img = self.roll(exif=exif_dates())
+        self.apply(img.parent, "film=x\n")
+        self.edit(img, "-IFD0:Model=Hi-Matic AF")
+        self.apply(img.parent, "film=y\n")
+        self.assertIn("was set by another program", self.apply(img.parent, "film=y\ncamera_make=Minolta\n"))
+        self.assertEqual(self.tags(img, "IFD0:Make", "IFD0:Model"), ["Minolta", "Hi-Matic AF"])
+        # Set before the first run, it is the scanner's, also after a restore.
+        img = self.roll(folder="r2", exif=exif_dates())
+        self.edit(img, "-IFD0:Model=V700")
+        self.apply(img.parent, "camera_make=Minolta\n")
+        self.assertEqual(self.restore(img.parent).returncode, 0)
+        self.apply(img.parent, "camera_make=Minolta\n")
+        self.assertEqual(self.tags(img, "IFD0:Model"), [None])
+
     def test_N5_only_page_one_loses_its_model(self) -> None:
         import test_restore_backup as t
         if not t.HAS_TIFFFILE:

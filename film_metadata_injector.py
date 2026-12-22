@@ -3252,6 +3252,20 @@ def edited_companions(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any]
     return sorted(edited)
 
 
+def set_after_a_run(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any], tag: str) -> bool:
+    """Whether another program set this tag after a run of this tool, also one that did not write it, and no run did since."""
+    edited = False
+    held: Optional[Dict[str, Any]] = None  # the tags as the last run or restore left them
+    known: Dict[str, Any] = {}
+    for entry, before, after in [*([] if record is None else _history(record, snapshot)), ({}, snapshot, snapshot)]:
+        if held is not None and _entry_knows(known, tag) and before.get(tag) != held.get(tag):
+            edited = before.get(tag) is not None
+        if before.get(tag) != after.get(tag):
+            edited = False
+        held, known = after, entry
+    return edited
+
+
 def _plan_legacy_restore(
     legacy: Dict[str, Any], state: Dict[str, Any], skip: set
 ) -> Dict[str, Any]:
@@ -4195,6 +4209,8 @@ def analyse_image(
         record = _load_backup(backup_path_for(img_path, backup_root))
         own, changed_since = own_tags(record, snapshot)
         edited = edited_companions(record, snapshot)
+        if set_after_a_run(record, snapshot, "IFD0:Model"):  # then it is no scanner's (see build_exif_commands)
+            changed_since.setdefault("IFD0:Model", None)
         tool_added = {tag: tool_added_items(record, snapshot, tag) for tag in ("IPTC:Keywords", "XMP-dc:Subject")}
     except BackupError as exc:
         logger.error(f"{exc}. '{img_path.name}' was not changed; fix or move that file first.")
