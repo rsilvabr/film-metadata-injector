@@ -672,9 +672,12 @@ class TestMakerNotes(TextCase):
     def test_the_same_error_without_silverfasts_note_is_still_a_refusal(self) -> None:
         img = self.silverfast(exif=sorted([*exif_dates(shapes.OLD), (0x927C, 7, b"XYZ1\0" + bytes(125))]))
         raw = img.read_bytes()
-        with self.spy():
-            counts, log = self.run_here(img.parent, camera_make="Canon")
-        self.assertEqual((counts, img.read_bytes()), ((0, 1, 0), raw))
+        # Seen by reading (the dry run says it too); without that check, ExifTool's own error stops it, with the hint.
+        for check in (fmi.write_problem, lambda *args: None):
+            with mock.patch.object(fmi, "write_problem", check), self.spy():
+                counts, log = self.run_here(img.parent, camera_make="Canon")
+            self.assertEqual((counts, img.read_bytes()), ((0, 1, 0), raw))
+            self.assertIn("take camera_make and camera_model out of this folder's metadata file", log)
         self.assertIn("Maker notes could not be parsed", log)
         self.assertFalse(any("-m" in args for args in self.writes))
 
