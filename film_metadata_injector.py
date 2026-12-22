@@ -2866,18 +2866,22 @@ def own_tags(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any]) -> Tupl
 def tool_added_items(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any], tag: str) -> List[str]:
     """
     The items of a keyword list that this tool added and that are still in
-    it, whatever another program did to the rest of the list. A restore that
-    put the list back forgets them. The runs of 1.1.0-dev1 and -dev2 also
+    it, whatever another program did to the rest of the list. A restore can
+    bring one back: an earlier film name, if another program changed the list
+    before the film was corrected. The runs of 1.1.0-dev1 and -dev2 also
     copied other programs' keywords from one list to the other: of theirs
     only the film name they wrote (it is in their UserComment) counts.
     """
     added: List[Any] = []
+    ever: List[Any] = []  # what this tool added at some time, and no other program since
+    held: Optional[List[Any]] = None  # the list as the last run or restore left it
     for entry, before, after in [] if record is None else _history(record, snapshot):
         old, new = _items(before.get(tag)), _items(after.get(tag))
         added = [item for item in added if item in old]  # what another program took out is not ours any more
+        ever = [item for item in ever if held is None or item in held or item not in old]
+        held = new
         if entry.get("action") == "restore":
-            put_back = tag in (entry.get("restored") or [])
-            added = [] if put_back else [item for item in added if item in new]
+            added = [item for item in new if item in added or (item in ever and item not in old)]
             continue
         fresh = [item for item in new if item not in old]
         if _entry_format(entry) < 4:
@@ -2885,6 +2889,7 @@ def tool_added_items(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any],
             film = re.match(r"Film: ([^|]*?)(?: \| |$)", comment) if isinstance(comment, str) else None
             fresh = [item for item in fresh if film and item == film.group(1)]
         added = [item for item in added if item in new] + fresh
+        ever += fresh
     now = _items(snapshot.get(tag))
     return [item for item in added if isinstance(item, str) and item in now]
 

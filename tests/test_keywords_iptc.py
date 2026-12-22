@@ -171,6 +171,14 @@ class TestKeywords(TextCase):
         self.assertEqual(added(["a", "f1"], first, restored), [])
         left = {**restored, "after": {"T": ["a", "f1"]}, "restored": [], "left": ["T"]}
         self.assertEqual(added(["a", "f1"], first, left), ["f1"])
+        # f1, b from another program, f1 -> f2, and a restore that can only go back to f1.
+        corrected = run(["a", "f1", "b"], ["a", "f2", "b"])
+        back = {**restored, "before": {"T": ["a", "f2", "b"]}, "after": {"T": ["a", "f1", "b"]}}
+        self.assertEqual(added(["a", "f1", "b"], first, corrected, back), ["f1"])
+        # f1 from another program, after the tool's own had been taken out.
+        again = run(["a", "f1", "f2"], ["a", "f1", "f3"])
+        back = {**restored, "before": {"T": ["a", "f3"]}, "after": {"T": ["a", "f1", "f2"]}}
+        self.assertEqual(added(["a", "f1", "f2"], first, run(["a", "f1"], ["a", "f2"]), again, back), ["f2"])
         # dev2 copied the other list's keywords too: only its film counts.
         old = run(None, ["Sendai", "f1"], tool_version="1.1.0-dev2")
         self.assertEqual(added(["Sendai", "f1"], old), [])
