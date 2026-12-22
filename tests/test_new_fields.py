@@ -164,6 +164,8 @@ class TestAuthorAndCopyright(FieldCase):
         img = self.roll(exif=exif_dates())
         self.apply(img.parent, f"copyright={TEXT}\n")
         self.edit(img, "-XMP-dc:Rights-pt-BR=Direitos")
+        self.assertNotIn("WARNING", self.apply(img.parent, f"copyright={TEXT}\n"), "there is nothing to write")
+        self.assertIn("its copyright is not from this tool", self.apply(img.parent, "copyright=(c) Ana\n"))
         self.assertEqual(self.restore(img.parent).returncode, 0)
         self.assertEqual(self.tags(img, COPYRIGHT, RIGHTS, NOTICE, "XMP-dc:Rights-pt-BR"), [None, None, None, "Direitos"])
 

@@ -913,7 +913,7 @@ def text_field_commands(
             if any(tag in own for tag, _ in places):
                 logger.info(f"{name}: {key}=none, but an earlier run wrote one; it stays (--restore takes it out).")
             continue
-        if not text.strip():
+        if not text.strip() or all(snapshot.get(tag) == text for tag, _ in places):
             continue
         foreign = [tag for tag, _ in places
                    if not _is_blank_text(snapshot.get(tag)) and snapshot[tag] != text and tag not in own]
