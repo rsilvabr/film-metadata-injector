@@ -331,6 +331,15 @@ class TestMetadataMenu(IniCase):  # M18
                 wanted = value if "\"z\"" not in value else "x 'y' ; 'z'"  # both quotes and a semicolon
                 self.assertEqual(fmi.ini_value(line.partition("=")[2]), wanted)
 
+    def test_typed_quotes(self) -> None:
+        """Quotes around the whole answer are dropped (a path pasted with them); others belong to the value."""
+        import film_metadata_menu as menu
+        for typed, wanted in (('"Summer" trip', '"Summer" trip'), ('the "Summer"', 'the "Summer"'), ("'60s lens", "'60s lens"),
+                              ("dogs'", "dogs'"), ('"a" and "b"', '"a" and "b"'), ('"C:\\my scans"', "C:\\my scans"),
+                              ("'C:\\my scans'", "C:\\my scans"), ('"', '"'), ('""', "old"), ("", "old")):
+            with self.subTest(typed), mock.patch.object(menu.console, "input", return_value=f" {typed} "):
+                self.assertEqual(menu.ask("Notes", "old"), wanted)
+
     def test_settings_of_an_older_menu(self) -> None:
         """Threshold and dedup mode are gone from the menu; an old settings file with them still loads."""
         import film_metadata_menu as menu

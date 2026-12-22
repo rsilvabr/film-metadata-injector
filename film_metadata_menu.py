@@ -140,7 +140,8 @@ def ask_backup_root(cfg: "ConfigManager", folder: Path) -> str:
 def ask(prompt: str, default: Optional[str] = None) -> str:
     suffix = f" [{default}]" if default not in (None, "") else ""
     raw = console.input(f"[bold cyan]{prompt}{suffix}:[/bold cyan] ").strip()
-    raw = raw.strip('"').strip("'")
+    if len(raw) > 1 and raw[0] in "\"'" and raw.find(raw[0], 1) == len(raw) - 1:
+        raw = raw[1:-1].strip()  # a path pasted in quotes; quotes inside a value ("Summer" trip) are part of it
     return raw if raw else (default or "")
 
 
