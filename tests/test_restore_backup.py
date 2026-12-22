@@ -1183,7 +1183,7 @@ class TestFixPass3Restore(RestoreTestCase):
         img = folder / "a.tif"
         tiff_with_blocks(img, [{"exif": [DATE_1], "irb": photoshop_block((0x0404, iptc_block("ps")))}])
         commands = fmi.build_exif_commands({"film": "Kodak Gold 200", "camera_make": "Olympus"},
-                                           fmi.get_exif_data(img), fmi.parse_date("2015-01-01"))
+                                           {})
         saved = {name: getattr(fmi, name, None) for name in ("layout_problem", "iptc2_problem")}
         fmi.layout_problem = lambda kind, blocks: None
         fmi.iptc2_problem = lambda snapshot, layout=None: None

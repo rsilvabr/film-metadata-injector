@@ -529,63 +529,35 @@ def get_image_files(folder: Path) -> List[Path]:
     return sorted(files)
 
 
-def get_exif_data(image_path: Path, timeout: int = 60) -> Optional[Dict[str, str]]:
-    """
-    Read EXIF metadata from an image using ExifTool (JSON output).
-    Returns None if reading failed (distinguishes from empty EXIF).
-    Tags that can exist in both EXIF and XMP are read from EXIF explicitly
-    so the decision logic is deterministic.
-    """
-    # Read EXIF-specific tags explicitly to avoid ambiguity between EXIF/XMP.
-    # Note: ExifTool uses "CreateDate" for the EXIF DateTimeDigitized tag.
-    explicit_tags = [
-        "-EXIF:Make",
-        "-EXIF:Model",
-        "-EXIF:ISO",
-        "-EXIF:LensModel",
-        "-EXIF:DateTimeOriginal",
-        "-EXIF:CreateDate",
-        "-EXIF:UserComment",
-        "-IPTC:Keywords",
-        "-XMP-dc:Subject",
-        "-XMP-exif:DateTimeDigitized",
-    ]
-    try:
-        result = run_exiftool_with_args_file(
-            ["-j", "-a", "-G"] + explicit_tags + [_abs(image_path)],
-            timeout=timeout,
-        )
-        data = json.loads(result.stdout)
-        if data and isinstance(data, list):
-            exif = {}
-            for k, v in data[0].items():
-                if v is None:
-                    exif[k] = ""
-                elif isinstance(v, list):
-                    # Preserve list semantics for keywords by joining only
-                    # non-empty items with a separator that is unlikely in values.
-                    exif[k] = "\x00".join(str(item) for item in v if str(item))
-                else:
-                    exif[k] = str(v)
-            return exif
-        return {}
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError, OSError) as exc:
-        logger.warning(f"Could not read EXIF from '{image_path}': {exc}")
-        return None
-
-
 # ---------------------------------------------------------------------------
 # Metadata mapping
 # ---------------------------------------------------------------------------
+def _text(value: Any) -> str:
+    """
+    A value of the metadata file as it is written: one line, without white
+    space at its end, which ExifTool leaves out when it reads Make, Model or
+    UserComment (the value would never read back as it was written).
+    """
+    if value is None:
+        return ""
+    return str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ").rstrip()
+
+
+def _shown(value: Any) -> str:
+    """A tag's value as text, for people. Bytes that are not UTF-8 are taken for Latin."""
+    return ", ".join(item if isinstance(item, str) else base64.b64decode(item["base64"]).decode("cp1252", "replace")
+                     for item in _items(value))
+
+
 def build_exif_commands(
     metadata: Dict[str, Any],
-    current_exif: Optional[Dict[str, str]],
-    threshold: Any = None,
+    snapshot: Dict[str, Any],
     dedup_mode: str = "normalize",
 ) -> List[Tuple[str, str, str, str]]:
     """
     Build a list of ExifTool commands from the metadata file: every field but
-    the dates (see date_commands). threshold is no longer used.
+    the dates (see date_commands). snapshot: the file's tags, exactly as they
+    are in it (read_tag_snapshot).
     Returns list of tuples: (exif_field, current_value, new_value, description)
     
     Logic:
@@ -595,24 +567,20 @@ def build_exif_commands(
     """
     commands: List[Tuple[str, str, str, str]] = []
 
-    # If EXIF read failed, skip all logic that depends on it.
-    if current_exif is None:
-        return commands
-    
     # Capture old Make/Model before we potentially overwrite them
-    old_make = current_exif.get("EXIF:Make", "")
-    old_model = current_exif.get("EXIF:Model", "")
+    old_make = _shown(snapshot.get("IFD0:Make"))
+    old_model = _shown(snapshot.get("IFD0:Model"))
     
     # Determine if we are ACTUALLY overwriting Make/Model this run
-    camera_make = metadata.get("camera_make")
-    camera_model = metadata.get("camera_model")
-    make_will_change = bool(camera_make and str(camera_make) != old_make)
-    model_will_change = bool(camera_model and str(camera_model) != old_model)
+    camera_make = _text(metadata.get("camera_make"))
+    camera_model = _text(metadata.get("camera_model"))
+    make_will_change = bool(camera_make and camera_make != snapshot.get("IFD0:Make"))
+    model_will_change = bool(camera_model and camera_model != snapshot.get("IFD0:Model"))
     
     # --- scanner_info: ALWAYS extract from existing UserComment first ---
     # This preserves scanner info even when refining camera_make/model in YAML
     scanner_info = ""
-    current_uc = current_exif.get("EXIF:UserComment", "")
+    current_uc = _shown(snapshot.get("ExifIFD:UserComment"))
     
     # Try to extract existing "Scanner: X" from UserComment (re-run safe)
     scanner_match = re.search(r"Scanner:\s*([^|]+)", current_uc)
@@ -626,12 +594,12 @@ def build_exif_commands(
             scanner_info = f"{old_make} {old_model}".strip()
     
     # --- camera_make -> EXIF:Make ---
-    if camera_make and make_will_change:
-        commands.append(("-EXIF:Make", old_make, str(camera_make), "camera_make"))
+    if make_will_change:
+        commands.append(("-EXIF:Make", old_make, camera_make, "camera_make"))
     
     # --- camera_model -> EXIF:Model ---
-    if camera_model and model_will_change:
-        commands.append(("-EXIF:Model", old_model, str(camera_model), "camera_model"))
+    if model_will_change:
+        commands.append(("-EXIF:Model", old_model, camera_model, "camera_model"))
 
     # --- iso -> EXIF:ISO ---
     iso = metadata.get("iso")
@@ -650,28 +618,24 @@ def build_exif_commands(
                     logger.warning(
                         f"ISO '{iso}' is not an integer; using {iso_int} (EXIF:ISO has no decimals)."
                     )
-                current_iso = current_exif.get("EXIF:ISO", "")
+                current_iso = _shown(snapshot.get("ExifIFD:ISO"))
                 if str(iso_int) != current_iso:
                     commands.append(("-EXIF:ISO", current_iso, str(iso_int), "iso"))
         except ValueError:
             logger.warning(f"Invalid ISO value '{iso}', must be numeric. Ignoring.")
 
     # --- lens -> EXIF:LensModel ---
-    lens = metadata.get("lens")
-    if lens:
-        current_lens = current_exif.get("EXIF:LensModel", "")
-        if not current_lens or str(lens) != current_lens:
-            commands.append(("-EXIF:LensModel", current_lens, str(lens), "lens"))
+    lens = _text(metadata.get("lens"))
+    if lens and lens != snapshot.get("ExifIFD:LensModel"):
+        commands.append(("-EXIF:LensModel", _shown(snapshot.get("ExifIFD:LensModel")), lens, "lens"))
 
     # --- Build comprehensive UserComment ---
     # NOTE: UserComment is rebuilt from scratch on every run. If you remove a
     # field (e.g., 'notes') from the YAML and re-run, it will be deleted from
     # the EXIF. The YAML is the single source of truth for UserComment.
-    film = metadata.get("film")
-    dev = metadata.get("dev")
-    notes = metadata.get("notes")
-    if notes is not None:
-        notes = str(notes).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    film = _text(metadata.get("film"))
+    dev = _text(metadata.get("dev"))
+    notes = _text(metadata.get("notes"))
     
     # Build UserComment parts
     uc_parts: List[str] = []
@@ -692,10 +656,11 @@ def build_exif_commands(
 
     # --- film -> IPTC:Keywords + XMP-dc:Subject ---
     if film:
-        film_str = str(film)
-        # Read raw keyword lists from each metadata family.
-        iptc_raw = [kw.strip() for kw in current_exif.get("IPTC:Keywords", "").split("\x00") if kw.strip()]
-        xmp_raw = [kw.strip() for kw in current_exif.get("XMP:Subject", "").split("\x00") if kw.strip()]
+        film_str = film
+        # The keyword lists of each metadata family, exactly as they are.
+        iptc_raw = [kw for kw in _items(snapshot.get("IPTC:Keywords")) if isinstance(kw, str)]
+        xmp_raw = [kw for kw in _items(snapshot.get("XMP-dc:Subject")) if isinstance(kw, str)]
+        iptc_shown, xmp_shown = _shown(snapshot.get("IPTC:Keywords")), _shown(snapshot.get("XMP-dc:Subject"))
         # Build unified deduplicated list preserving first-seen order.
         # Matching is case-insensitive so a roll re-tagged as "kodak portra 400"
         # does not pile up next to an existing "Kodak Portra 400"; the casing
@@ -719,16 +684,16 @@ def build_exif_commands(
                 needs_rewrite = True
 
         if dedup_mode == "normalize" and needs_rewrite:
-            commands.append(("-IPTC:Keywords=", current_exif.get("IPTC:Keywords", ""), "", "film (clear Keywords)"))
+            commands.append(("-IPTC:Keywords=", iptc_shown, "", "film (clear Keywords)"))
             for kw in final_keywords:
                 commands.append(("-IPTC:Keywords=", "", kw, "film (Keywords)"))
-            commands.append(("-XMP-dc:Subject=", current_exif.get("XMP:Subject", ""), "", "film (clear XMP Subject)"))
+            commands.append(("-XMP-dc:Subject=", xmp_shown, "", "film (clear XMP Subject)"))
             for kw in final_keywords:
                 commands.append(("-XMP-dc:Subject=", "", kw, "film (XMP Subject)"))
         elif not film_present:
             # Preserve mode (or normalize with no changes needed): only append if absent.
-            commands.append(("-Keywords+=", current_exif.get("IPTC:Keywords", ""), film_str, "film (Keywords)"))
-            commands.append(("-XMP-dc:Subject+=", current_exif.get("XMP:Subject", ""), film_str, "film (XMP Subject)"))
+            commands.append(("-Keywords+=", iptc_shown, film_str, "film (Keywords)"))
+            commands.append(("-XMP-dc:Subject+=", xmp_shown, film_str, "film (XMP Subject)"))
 
     return commands
 
@@ -3378,19 +3343,13 @@ def analyse_image(
     except BackupError as exc:
         logger.error(f"{exc}. '{img_path.name}' was not changed; fix or move that file first.")
         return failed
-    # Read after the snapshot: if the file changes in between, the snapshot no
-    # longer matches it and backup_and_apply refuses it.
-    current_exif = get_exif_data(img_path, options.timeout)
-    if current_exif is None:
-        logger.warning(f"Skipping '{img_path}' due to EXIF read failure.")
-        return failed
     try:
         commands = date_commands(snapshot, own, changed_since, metadata, index, options.cleanup_xmp_dtd,
                                  img_path.name, options.images, edited)
     except DateRefused as exc:
         logger.error(f"'{img_path.name}' was not changed: {exc}.")
         return failed
-    commands += build_exif_commands(metadata, current_exif, dedup_mode=options.dedup_mode)
+    commands += build_exif_commands(metadata, snapshot, options.dedup_mode)
     if commands:
         problem = restore_problem(snapshot, intended_values(snapshot, commands))
         if problem:
