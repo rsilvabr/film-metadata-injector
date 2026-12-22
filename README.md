@@ -102,6 +102,7 @@ The files are scans, so the date in the metadata file (the roll's) is the one th
 | Blank: absent, empty, spaces, zeros, or the Frontier's `    :  :     :  :  ` | Replaced. A blank is never moved anywhere. |
 | A date this script wrote (it knows from the backup) | Kept if it is the same day, so a frame added to the folder later does not rewrite the others. If you corrected the `date` in the metadata file, replaced. It is never moved to `CreateDate`. |
 | A date this script wrote and another program changed since | Left as it is, with a warning at every run that names the file and both dates. |
+| The day of the metadata file at a frame's time — midnight plus fewer seconds than the folder has images, or up to ten minutes past midnight — that the backup does not know (written by v1.0.0, or the folder was moved away from its backups) | Taken for the script's own: kept, and never moved to `CreateDate`. |
 | Any other date (the scanner's) | Replaced. If `CreateDate` is blank and there is no `scan_date`, the old date moves to `EXIF:CreateDate` (ExifTool's name for `DateTimeDigitized`) and `XMP-exif:DateTimeDigitized`, with its fraction of a second and time zone. If `CreateDate` already has a date, that is kept and the old one stays in the backup only. |
 | Text that is not a date | The file is not touched and counts as failed. |
 
@@ -113,7 +114,7 @@ If `date` is missing, or `date_precision` is `unknown`, none of these tags is to
 
 **Camera photos in a roll folder.** A file with an `ExposureTime` or an `FNumber` was made by a camera and has its own real date, so it is skipped with a warning and counted apart (not as a failure). For film scanned with a camera, use `--include-camera-files`.
 
-**Without the backups** (deleted, or another `--backup-root`) the script does not know its own dates: they count as the scanner's. Running again with the same metadata file changes nothing; with a corrected `date`, the wrong one moves to `CreateDate` if that is blank.
+**Without the backups** (deleted, another `--backup-root`, the folder moved, or a roll written by v1.0.0) the script knows its own dates only by their form (see the table). Running again with the same `date` leaves them as they are; with a corrected `date`, the wrong one counts as the scanner's and moves to `CreateDate` if that is blank.
 
 ### Comprehensive UserComment Format
 

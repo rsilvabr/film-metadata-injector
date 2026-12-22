@@ -305,6 +305,24 @@ def frame_datetime(date_raw: str, index: int) -> str:
     return (start + datetime.timedelta(seconds=index)).strftime("%Y:%m:%d %H:%M:%S")
 
 
+# The seconds after midnight that count as a frame's (see is_frame_date), if
+# the folder has fewer images than this.
+FRAME_SECONDS = 600
+
+
+def is_frame_date(value: Any, wanted: str, count: int) -> bool:
+    """
+    Whether a date has the form frame_datetime gives to a frame of the day of
+    wanted: midnight plus fewer seconds than the folder has images. The
+    folder may have had more images when it was written (frames deleted
+    since), so the first ten minutes of the day count in any case.
+    """
+    if not isinstance(value, str) or not re.match(r"^\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}$", value):
+        return False
+    hours, minutes, seconds = (int(part) for part in value[11:].split(":"))
+    return value[:10] == wanted[:10] and hours * 3600 + minutes * 60 + seconds < max(count, FRAME_SECONDS)
+
+
 def _old_date(value: Any) -> Optional[Tuple[str, str]]:
     """
     A date found in the file, as (what EXIF CreateDate holds, what XMP holds:
@@ -733,14 +751,15 @@ def date_commands(
     index: int,
     cleanup_xmp_dtd: bool = False,
     name: str = "",
+    count: int = 1,
 ) -> List[Tuple[str, str, str, str]]:
     """
     The date commands of one image (tuples as in build_exif_commands).
 
     The file is a scan, so the roll's date goes into DateTimeOriginal
     whatever the scanner left there; index gives the frame its second (see
-    frame_datetime). own / changed_since say which values this tool wrote
-    (own_tags). In this order:
+    frame_datetime), count is the number of images in the folder. own /
+    changed_since say which values this tool wrote (own_tags). In this order:
 
     - the metadata file has no date (or date_precision: unknown): no date tag
       is touched (scan_date apart);
@@ -750,6 +769,9 @@ def date_commands(
       file gives no time (a frame added to the roll later must not rewrite
       the others), else replaced;
     - a date this tool wrote and another program changed: left, with a warning;
+    - a date in the form this tool gives to a frame of this very day, which
+      the backup does not know (is_frame_date: a roll written by v1.0.0, a
+      folder moved away from its backups): taken for the tool's own;
     - any other date: replaced, and moved to CreateDate and
       XMP-exif:DateTimeDigitized if CreateDate is blank and there is no
       scan_date;
@@ -789,7 +811,7 @@ def date_commands(
         wanted = frame_datetime(date_raw, index)
         if present == wanted or is_blank_date(present):
             result = wanted
-        elif _DTO in own:
+        elif _DTO in own or (_DTO not in changed_since and is_frame_date(present, wanted, count)):
             result = present if present[:10] == wanted[:10] and not has_time(date_raw) else wanted
         elif _DTO in changed_since:
             logger.warning(
@@ -3195,12 +3217,13 @@ def _print_plain_table(changes: List[Tuple[Path, str, str, str, str]]) -> None:
 # Folder processing
 # ---------------------------------------------------------------------------
 class AnalysisOptions(NamedTuple):
-    """The command-line choices that decide what is written to an image."""
+    """The choices that decide what is written to an image. images: how many the folder has."""
 
     dedup_mode: str = "normalize"
     cleanup_xmp_dtd: bool = False
     include_camera_files: bool = False
     timeout: int = 60
+    images: int = 1
 
 
 ANALYSED, SKIPPED, ANALYSIS_FAILED = "analysed", "skipped", "failed"
@@ -3257,7 +3280,8 @@ def analyse_image(
         logger.warning(f"Skipping '{img_path}' due to EXIF read failure.")
         return failed
     try:
-        commands = date_commands(snapshot, own, changed_since, metadata, index, options.cleanup_xmp_dtd, img_path.name)
+        commands = date_commands(snapshot, own, changed_since, metadata, index, options.cleanup_xmp_dtd,
+                                 img_path.name, options.images)
     except DateRefused as exc:
         logger.error(f"'{img_path.name}' was not changed: {exc}.")
         return failed
@@ -3316,7 +3340,7 @@ def process_folder(
     # Phase 1: Analysis (parallel if workers > 1)
     # The place in the folder is fixed here, before any image is read: a file
     # that fails or is skipped keeps its second.
-    options = AnalysisOptions(dedup_mode, cleanup_xmp_dtd, include_camera_files, timeout)
+    options = AnalysisOptions(dedup_mode, cleanup_xmp_dtd, include_camera_files, timeout, len(images))
 
     def analyse(index: int, img_path: Path) -> Analysis:
         try:

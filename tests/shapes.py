@@ -172,6 +172,12 @@ ROWS: Dict[str, Row] = {
                                          says="the old date is only in the backup"),
     "D4c_scan_date": Row({"exif": exif_dates(OLD)}, **_follows(create=SCAN_INI, dtd=SCAN_INI),
                          ini=INI + "scan_date=2024-03-10\n", edited=EDITED + "scan_date=2024-03-10\n"),
+    # Written by v1.0.0, or by this version with the backup out of reach (addition of round 3).
+    "D4d_frame_date_the_backup_does_not_know": Row(
+        {"exif": exif_dates("2023:03:01 00:00:07", NORITSU_BLANK)},
+        after={DTO: "2023:03:01 00:00:07", CREATE: NORITSU_BLANK, XMP_DTD: None},
+        after_edit={DTO: "2023:03:01 00:00:07", CREATE: NORITSU_BLANK, XMP_DTD: None},
+        edited=EDITED.replace("2023-03-08", "2023-03-01")),
     "D7_not_a_date": Row({"exif": exif_dates("yesterday at 15h")}, refused="neither a date nor blank"),
     "D8_camera_photo": Row({"exif": sorted(exif_dates(OLD) + CAMERA)}, **_follows(create=OLD, dtd=OLD)),
     "D9_fraction_and_zone_deleted": Row({"exif": exif_dates(OLD, SCANNED, "65", "+09:00")},

@@ -173,6 +173,50 @@ class TestScanRule(DatesCase):
         self.assertEqual(self.tags(img, DTO), [shapes.V])
 
 
+class TestDateTheBackupDoesNotKnow(DatesCase):
+    """Round 2 check, minor 1: such a date went to CreateDate as if it were the scan date."""
+
+    def test_moved_folder_with_a_frame_deleted_and_one_added(self) -> None:
+        for name in ("b.jpg", "c.jpg", "d.jpg", "e.jpg"):
+            self.roll(name)
+        self.apply(self.tmp / "roll", "date=2023-03-01\n")
+        (self.tmp / "roll").rename(self.tmp / "moved")
+        folder = self.tmp / "moved"
+        (folder / "c.jpg").unlink()
+        self.assertIn("No changes needed", self.apply(folder, "date=2023-03-01\n"))
+        self.roll("a.jpg", "moved")
+        self.apply(folder, "date=2023-03-01\nfilm=Kodak Gold 200\n")
+        self.assertEqual({p.name: self.tags(p, DTO, CREATE, XMP_DTD) for p in fmi.get_image_files(folder)},
+                         {f"{n}.jpg": [f"2023:03:01 00:00:0{s}", None, None] for n, s in
+                          (("a", 0), ("b", 0), ("d", 2), ("e", 3))})
+
+    def test_roll_of_v100(self) -> None:
+        """v1.0.0 wrote midnight in every frame."""
+        for name in ("a.jpg", "b.jpg"):
+            self.roll(name, exif=exif_dates(shapes.V, shapes.NORITSU_BLANK))
+        output = self.apply(self.tmp / "roll", "date=2023-03-01\n")
+        self.assertIn("No changes needed", output)
+
+    def test_what_counts_as_a_frames_date(self) -> None:
+        wanted = "2023:03:01 00:00:05"
+        for value, count, expected in (
+            ("2023:03:01 00:00:00", 1, True), ("2023:03:01 00:09:59", 1, True), ("2023:03:01 00:10:00", 1, False),
+            ("2023:03:01 00:10:00", 601, True), ("2023:03:01 00:10:00", 600, False),
+            ("2023:03:02 00:00:01", 40, False), ("2023:03:01", 40, False), ("2023:03:01 00:00:01.5", 40, False),
+            (None, 40, False), ({"base64": "AA=="}, 40, False),
+        ):
+            self.assertIs(fmi.is_frame_date(value, wanted, count), expected, value)
+
+    def test_a_time_added_to_the_metadata_file_replaces_it(self) -> None:
+        self.assertEqual(self.commands({DTO: "2023:03:01 00:00:07"}, {"date": "2023-03-01 14:30:00"}),
+                         {"-EXIF:DateTimeOriginal": "2023:03:01 14:30:00"})
+
+    def test_a_date_another_program_set_to_midnight_is_still_its_own(self) -> None:
+        snapshot = {DTO: "2023:03:01 00:00:02"}
+        with self.assertLogs("film_metadata_injector", "WARNING"):
+            self.assertEqual(self.commands(snapshot, {"date": "2023-03-01"}, since={DTO: "2023:03:01 00:00:09"}), {})
+
+
 class TestFrameSeconds(DatesCase):
     NAMES = ["B2.jpg", "a.jpg", "a10.jpg", "a9.jpg", "c.JPG"]
 
