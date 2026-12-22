@@ -14,7 +14,7 @@ import hashlib
 import struct
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_restore_backup import (  # noqa: E402
@@ -385,7 +385,49 @@ REFUSED_SHAPES: Dict[str, Tuple[str, Any, str]] = {
 }
 
 
+def _patched(name: str, find: bytes, patch: bytes, **blocks: Any) -> Callable[[Path], None]:
+    """An image whose directory entry that starts with find gets patch there."""
+    def make(path: Path) -> None:
+        data = build(path, **{"exif": exif_dates(OLD), **blocks}).read_bytes()
+        assert data.count(find) == 1, name
+        path.write_bytes(data.replace(find, patch))
+    return make
+
+
+def _entry(tag: int, typ: int, count: int) -> bytes:
+    return struct.pack("<HHI", tag, typ, count)
+
+
+# C9 and MN: what ExifTool finds only when it writes, and the dry run finds by reading (round 4).
+for _ext in ("jpg", "tif"):
+    _date = _entry(0x9003, 2, 20)
+    REFUSED_SHAPES.update({f"{_name}__{_ext}": (f"a.{_ext}", _made, _reason) for _name, _made, _reason in (
+        ("C9_bad_type", _patched("type", _date, _entry(0x9003, 99, 20)), "has an unknown type (99)"),
+        ("C9_value_past_the_end", _patched("end", _date, _entry(0x9003, 2, 0xFFFFFF)), "runs past the end"),
+        ("C9_two_entries_for_a_tag", _patched("twice", _entry(0xA431, 2, 3), _entry(0xA430, 2, 3),
+                                              exif=[text_entry(0xA430, "ab"), text_entry(0xA431, "cd")]),
+         "it has two entries for tag 0xa430"),
+        ("C6_iptc_records_out_of_order",
+         lambda path: build(path, exif=exif_dates(), iptc=V4 + ds(2, 25, b"a") + ds(1, 20, b"x")),
+         "records of its IPTC block are not in order"),
+    )})
+REFUSED_SHAPES.update({
+    "C9_tiff_named_jpg": ("a.jpg", lambda path: path.write_bytes(
+        build(path.with_name("x.tif"), exif=exif_dates()).read_bytes()) and path.with_name("x.tif").unlink(),
+        "it is not a JPEG, as its name says, but a TIFF"),
+    "C9_png_named_jpg": ("a.jpg", lambda path: path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 40),
+                         "it is not a JPEG, as its name says, but a PNG"),
+    "MN_unreadable_note": ("a.tif", lambda path: build(path, exif=[(0x927C, 7, b"LSI2\0" + bytes(range(125)))]),
+                           "maker notes that ExifTool cannot read with this camera_make"),
+    "MN_two_notes": ("a.tif", lambda path: build(path, exif=[SILVERFAST_NOTE, SILVERFAST_NOTE]), "two entries for tag 0x927c"),
+})
+
+
 def build_refused(path: Path, blocks: Any) -> Path:
+    if callable(blocks):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        blocks(path)
+        return path
     if path.suffix == ".jpg":
         return jpeg_with_segments(path, blocks)
     tiff_with_blocks(path, blocks)

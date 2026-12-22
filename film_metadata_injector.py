@@ -1634,20 +1634,172 @@ def tiff_entries(f: Any) -> Dict[Tuple[str, int], Tuple[int, int, bytes]]:
     return out
 
 
-def maker_note(path: Path) -> Optional[bytes]:
+@contextlib.contextmanager
+def _exif_source(path: Path):
+    """The open file that holds the EXIF directories of an image, from their TIFF header on; None without any."""
+    with open(path, "rb") as f:
+        if f.read(2) != b"\xff\xd8":
+            yield f
+            return
+        exif: List[bytes] = []
+        _jpeg_layout(f, [], exif)
+        yield io.BytesIO(exif[0]) if exif else None
+
+
+def maker_note(path: Path, where: str = "IFD0.Exif") -> Optional[bytes]:
     """The bytes of a file's maker note, None if it has none (or its EXIF cannot be read)."""
     try:
-        with open(path, "rb") as f:
-            source: Any = f
-            if f.read(2) == b"\xff\xd8":
-                exif: List[bytes] = []
-                _jpeg_layout(f, [], exif)
-                if not exif:
-                    return None
-                source = io.BytesIO(exif[0])
-            return tiff_entries(source).get(("IFD0.Exif", 0x927C), (0, 0, None))[2]
+        with _exif_source(path) as source:
+            return None if source is None else tiff_entries(source).get((where, 0x927C), (0, 0, None))[2]
     except (LayoutError, struct.error, OSError):
         return None
+
+
+# ---------------------------------------------------------------------------
+# What ExifTool will refuse to write, as far as reading tells
+# ---------------------------------------------------------------------------
+def name_problem(path: Path) -> Optional[str]:
+    """Why ExifTool will not write this file for what its name says it is (None if it is that)."""
+    with open(path, "rb") as f:
+        head = f.read(12)
+    starts = ((b"\xff\xd8", "a JPEG"), (b"II*\0", "a TIFF"), (b"MM\0*", "a TIFF"), (b"\x89PNG", "a PNG"),
+              (b"GIF8", "a GIF"), (b"RIFF", "a WebP"))
+    found = next((kind for start, kind in starts if head.startswith(start)), "something else")
+    named = "a TIFF" if path.suffix.lower() in (".tif", ".tiff") else "a JPEG"
+    return None if found == named else f"it is not {named}, as its name says, but {found}"
+
+
+def exif_damage(f: Any) -> Optional[str]:
+    """
+    What in the directories of a TIFF (or of a JPEG's EXIF segment) makes
+    ExifTool refuse to write the file, None if nothing here does. The rules
+    are those of its writer (WriteExif.pl): a directory or a value outside
+    the file, a value over its own directory, an unknown type, two entries
+    for one tag. Its reader passes over all of them.
+    """
+    size = f.seek(0, os.SEEK_END)
+    f.seek(0)
+    head = f.read(8)
+    if head[:4] not in (b"II*\0", b"MM\0*"):
+        return None
+    e = "<" if head[:2] == b"II" else ">"
+    todo: List[Tuple[str, int, bool]] = [("IFD0", struct.unpack(e + "I", head[4:])[0], True)]
+    seen: set = set()
+    while todo:
+        where, offset, chain = todo.pop()
+        if offset in seen:
+            continue
+        seen.add(offset)
+        f.seek(offset)
+        count = f.read(2)
+        n = struct.unpack(e + "H", count)[0] if len(count) == 2 else 0
+        table = f.read(12 * n)
+        if len(count) < 2 or len(table) < 12 * n:
+            return f"its {where} runs past the end"
+        after, end, tags = f.read(4), offset + 2 + 12 * n, set()
+        for i in range(n):
+            tag, typ, items = struct.unpack(e + "HHI", table[12 * i:12 * i + 8])
+            if typ == 0 and items == 0 and i:
+                continue  # an empty entry, which ExifTool drops
+            name = f"tag 0x{tag:04x} of its {where}"
+            if typ not in range(1, 14) and typ != 129:
+                return f"{name} has an unknown type ({typ})"
+            if tag in tags:
+                return f"it has two entries for {name}"
+            tags.add(tag)
+            length, field = items * _TIFF_TYPE_SIZES.get(typ, 1), table[12 * i + 8:12 * i + 12]
+            at = struct.unpack(e + "I", field)[0]
+            if length > 4 and tag != 0xC519:  # a Hasselblad's own, whose size ExifTool knows to be wrong
+                if at + length > size:
+                    return f"the value of {name} runs past the end"
+                if at < 8 or (at < end and at + length > offset):
+                    return f"the value of {name} lies over the directory itself"
+            if tag in _SUB_IFDS:
+                if typ not in (1, 3, 4, 6, 8, 9, 13):
+                    return f"{name} is no pointer"
+                if typ in (4, 13):
+                    subs = [at]
+                    if length > 4:
+                        here = f.tell()
+                        f.seek(at)
+                        subs = list(struct.unpack(f"{e}{items}I", f.read(length)))
+                        f.seek(here)
+                    todo += [(f"{where}.{_SUB_IFDS[tag]}{k if len(subs) > 1 else ''}", sub, False)
+                             for k, sub in enumerate(subs) if items]
+        following = struct.unpack(e + "I", after)[0] if len(after) == 4 else 0
+        if chain and following:
+            todo.append((f"IFD{int(where[3:]) + 1}", following, True))
+    return None
+
+
+def _note_cannot_be_written(note: bytes, make: Any, new_make: Any, new_model: Any, endian: str, timeout: int) -> bool:
+    """
+    Whether ExifTool refuses to write a TIFF with this maker note once the
+    file has the new Make and Model. It decides that by the note's first
+    bytes and the Make, so it is asked with a tiny TIFF that holds nothing
+    else, in the temp folder.
+    """
+    def ifd(entries: List[Tuple[int, int, bytes]], at: int) -> bytes:
+        table, values, start = b"", b"", at + 2 + 12 * len(entries) + 4
+        for tag, typ, raw in entries:
+            field = raw.ljust(4, b"\0")
+            if len(raw) > 4:
+                field = struct.pack(endian + "I", start + len(values))
+                values += raw + b"\0" * (len(raw) % 2)
+            table += struct.pack(endian + "HHI", tag, typ, len(raw) // _TIFF_TYPE_SIZES[typ]) + field
+        return struct.pack(endian + "H", len(entries)) + table + b"\0" * 4 + values
+
+    old = (_shown(make) or "?").encode("utf-8") + b"\0"
+    first = ifd([(271, 2, old), (34665, 4, b"\0" * 4)], 8)
+    first = ifd([(271, 2, old), (34665, 4, struct.pack(endian + "I", 8 + len(first)))], 8)
+    file = Path(tempfile.mkdtemp(prefix="fmi-note-")) / "note.tif"
+    try:
+        file.write_bytes((b"II*\0" if endian == "<" else b"MM\0*") + struct.pack(endian + "I", 8) + first
+                         + ifd([(0x927C, 7, note)], 8 + len(first)))
+        run_exiftool_with_args_file(
+            ["-q", "-overwrite_original", f"-IFD0:Make= {_shown(new_make)}", f"-IFD0:Model= {_shown(new_model)}",
+             "-ExifIFD:ISO=1", str(file)], timeout=timeout)
+    except subprocess.CalledProcessError as exc:
+        return _NOTE_ERROR in (exc.stderr or "")
+    finally:
+        shutil.rmtree(file.parent, ignore_errors=True)
+    return False
+
+
+def write_problem(
+    img_path: Path, iptc: Optional[bytes], commands: List[Tuple[str, str, str, str]], snapshot: Dict[str, Any],
+    timeout: int = 60,
+) -> Optional[str]:
+    """
+    Why ExifTool would refuse to write these commands into this file, or
+    would write them where its own reader does not see them: what can be
+    told by reading, so that the dry run says it too (None: nothing found;
+    ExifTool may still find something when it writes).
+    """
+    fields = [field for field, _, _, _ in commands]
+    records = [record for record, _, _ in iptc_datasets(iptc or b"")]
+    if records != sorted(records) and any(field.startswith("-IPTC:") for field in fields):
+        return "the records of its IPTC block are not in order, so ExifTool would not write into it"
+    is_tiff = img_path.suffix.lower() in (".tif", ".tiff")
+    if not is_tiff and all(field.startswith(("-IPTC:", "-XMP", "-Photoshop:")) for field in fields):
+        return None  # the EXIF segment is copied as it is
+    with _exif_source(img_path) as source:
+        damage = None if source is None else exif_damage(source)
+        if source is not None:
+            source.seek(0)
+        endian = ">" if source is not None and source.read(2) == b"MM" else "<"
+    if damage:
+        return f"its EXIF is damaged: {damage}"
+    if is_tiff:
+        in_place = maker_note(img_path)
+        note = maker_note(img_path, "IFD0") if in_place is None else in_place
+        # SilverFast's own note does not stop a run (see write_side_file).
+        if note is not None and not (in_place or b"").startswith(SILVERFAST_NOTE):
+            new = {**snapshot, **intended_values(snapshot, commands)}
+            if _note_cannot_be_written(note, snapshot.get("IFD0:Make"), new.get("IFD0:Make"), new.get("IFD0:Model"),
+                                       endian, timeout):
+                return _NOTE_HINT
+    return None
 
 
 # What ExifTool adds to a file that lacks it, when the injection writes:
@@ -2169,6 +2321,7 @@ _NEW_DIGEST = ("-Photoshop:IPTCDigest", "new")
 _COMMAND_TARGETS: Dict[str, str] = {
     "-EXIF:Make": "IFD0:Make",
     "-EXIF:Model": "IFD0:Model",
+    "-IFD0:Model=": "IFD0:Model",
     "-EXIF:ISO": "ExifIFD:ISO",
     "-EXIF:LensModel": "ExifIFD:LensModel",
     "-EXIF:DateTimeOriginal": "ExifIFD:DateTimeOriginal",
@@ -2321,7 +2474,6 @@ def _decoded_notes(path: Path, timeout: int) -> Dict[str, Any]:
 
 def maker_note_problem(img_path: Path, side_file: Path, camera: bool, timeout: int) -> Optional[str]:
     """
-    "-IFD0:Model=": "IFD0:Model",
     Why the maker note of a side file is not the image's (None if it is).
     ExifTool chooses by the Make how to read a maker note and how to move the
     pointers in it, and the run may change the Make. The same bytes are right
@@ -3652,6 +3804,8 @@ SILVERFAST_NOTE = b"LSI1\0"
 _NOTE_ERROR = "Error: [minor] Maker notes could not be parsed"
 _NOTE_WARNING = "Warning: Maker notes could not be parsed"  # the same with -m
 _NEUTRAL_MAKE = "SilverFast"
+_NOTE_HINT = ("it has maker notes that ExifTool cannot read with this camera_make, and it writes no TIFF then; take "
+              "camera_make and camera_model out of this folder's metadata file, or accept that this file is left")
 
 
 class SideFileError(Exception):
@@ -3791,7 +3945,8 @@ def apply_exif_commands(
         logger.debug(f"ExifTool OK: {image_path}")
         return result
     except subprocess.CalledProcessError as exc:
-        logger.error(f"Failed to write EXIF to '{image_path}': {(exc.stderr or '').strip() or exc}")
+        hint = f" ({_NOTE_HINT})" if _NOTE_ERROR in (exc.stderr or "") else ""
+        logger.error(f"Failed to write EXIF to '{image_path}': {(exc.stderr or '').strip() or exc}{hint}")
         return None
     except subprocess.TimeoutExpired:
         logger.error(f"Timeout writing EXIF to '{image_path}'")
@@ -3931,6 +4086,10 @@ def analyse_image(
             "use --include-camera-files."
         )
         return Analysis(SKIPPED, [], snapshot)
+    problem = name_problem(img_path)
+    if problem:
+        logger.error(f"'{img_path.name}' was not changed: {problem}.")
+        return failed
     try:
         record = _load_backup(backup_path_for(img_path, backup_root))
         own, changed_since = own_tags(record, snapshot)
@@ -3955,7 +4114,8 @@ def analyse_image(
     commands = in_write_order(commands)
     if commands:
         problem = (iptc_text_problem(state, commands)
-                   or restore_problem(snapshot, intended_values(snapshot, commands)))
+                   or restore_problem(snapshot, intended_values(snapshot, commands))
+                   or write_problem(img_path, iptc[0] if iptc else None, commands, snapshot, options.timeout))
         if problem:
             logger.error(f"'{img_path.name}' was not changed: {problem}.")
             return failed
@@ -3964,6 +4124,9 @@ def analyse_image(
             if problem:
                 logger.error(_no_pixels_text(img_path, problem))
                 return failed
+        if camera and any(c[0].startswith(("-EXIF:Make", "-EXIF:Model", "-IFD0:Model")) for c in commands):
+            logger.info(f"{img_path.name}: only the write shows whether the camera's maker notes read the same with "
+                        "the new Make and Model; if they do not, it is refused then.")
     return Analysis(ANALYSED, commands, snapshot)
 
 
@@ -4309,6 +4472,7 @@ def main() -> None:
     total_modified = 0
     total_failed = 0
     total_skipped = 0
+    bad_folders: List[Path] = []  # their metadata file cannot be used
 
     for folder, meta_file in target_folders.items():
         logger.info(f"Processing: {folder} (metadata: {meta_file.name})")
@@ -4343,6 +4507,10 @@ def main() -> None:
         logger.warning(f"Total images skipped (made by a camera): {total_skipped}")
     if total_failed:
         logger.error(f"Total images with failures: {total_failed}")
+    if bad_folders:
+        logger.error(f"Folders left out, their metadata file cannot be used: {len(bad_folders)} "
+                     f"({'; '.join(str(f) for f in bad_folders)})")
+    if total_failed or bad_folders:
         sys.exit(1)
 
 
@@ -4353,8 +4521,3 @@ if __name__ == "__main__":
         print()
         logger.error("Interrupted by user (Ctrl+C).")
         sys.exit(130)
-    bad_folders: List[Path] = []  # their metadata file cannot be used
-    if bad_folders:
-        logger.error(f"Folders left out, their metadata file cannot be used: {len(bad_folders)} "
-                     f"({'; '.join(str(f) for f in bad_folders)})")
-    if total_failed or bad_folders:
