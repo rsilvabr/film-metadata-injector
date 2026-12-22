@@ -59,6 +59,7 @@ _configure_stdio_encoding()
 
 try:
     from rich.console import Console
+    from rich.markup import escape
     from rich.table import Table
     RICH_AVAILABLE = True
 except ImportError:
@@ -4074,10 +4075,10 @@ def print_dry_run_table(changes: List[Tuple[Path, str, str, str, str]]) -> None:
 
         for img_path, field, current, new_val, desc in changes:
             table.add_row(
-                str(img_path.name),
+                escape(img_path.name),  # "[x]" is text here, not Rich's markup
                 field.lstrip("-"),
-                current or "(empty)",
-                new_val,
+                escape(current) or "(empty)",
+                escape(new_val),
                 desc,
             )
         try:

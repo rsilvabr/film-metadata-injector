@@ -216,6 +216,13 @@ class TestOutput(IniCase):
         self.assertIn("Dry-run mode: nothing was written.", out)
         self.assertIn("Detected changes", self.run_injector(str(root), "--recursive", "--details").stdout)
 
+    def test_brackets_are_shown_in_the_table(self) -> None:
+        img = self.roll("scan [x].jpg", exif=exif_dates())
+        (img.parent / "film-metadata.ini").write_text("lens=50 [a] mm\n", encoding="utf-8")
+        table = self.run_injector(str(img.parent), "--details").stdout  # the log goes to stderr
+        self.assertIn("scan [x].jpg", table)
+        self.assertIn("50 [a] mm", table)
+
     def test_report(self) -> None:
         root = self.rolls()
         images = {p: p.read_bytes() for p in root.rglob("*.jpg")}
