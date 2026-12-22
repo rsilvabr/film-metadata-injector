@@ -12,7 +12,8 @@ This script fixes that:
 
 - **Writes the roll's date** into `DateTimeOriginal`, whatever the scanner left there, one second apart per frame so the roll keeps its order
 - **Moves a real scanner date to `DateTimeDigitized`** if that is empty, preserving history
-- **Injects camera, film stock, ISO, lens, development process, and notes** into EXIF
+- **Injects camera, film stock, ISO, lens, development process, roll number, headline, and notes** into EXIF, IPTC and XMP
+- **Adds your name and copyright**, if you give them
 
 ## Expected Folder Structure
 
@@ -40,7 +41,10 @@ date_precision: roll      # roll | exact | unknown
 lens: 50mm f/1.4
 dev: C-41
 scan_date: 2024-03-10     # Optional: when scanned
-notes: "Test shoot at the park"
+roll: 23                  # Optional: your number for the roll
+lab_no: 1005              # Optional: the lab's number
+headline: "Test shoot"    # Optional: what the roll shows
+notes: "At the park, half frame"
 ```
 
 ### INI (`film-metadata.ini`) — simple fallback
@@ -55,7 +59,10 @@ date_precision=roll
 lens=50mm f/1.4
 dev=C-41
 scan_date=2024-03-10
-notes=Test shoot at the park
+roll=23
+lab_no=1005
+headline=Test shoot
+notes=At the park, half frame
 ```
 
 In INI files, ` ;` starts an inline comment, so wrap a value in quotes if it needs a semicolon: `notes="roll #3 ; half frame"`. Quotes count only around the whole value: `notes="Summer" trip` keeps them. A `#` never starts a comment mid-value, because film notes use it constantly (`roll #3`). The menu's metadata wizard quotes automatically when needed.
@@ -66,7 +73,7 @@ Nothing is written in a folder whose metadata file has a mistake; the run names 
 
 - a key that does not exist (`rol=23`, `camera-make=`), a key given twice, a line without `=`. Letter case does not matter: `Film=` is `film=`;
 - a `date` or `scan_date` that is not a date, an `iso` that is not a whole number from 1 to 65535, a `date_precision` other than `roll`, `exact`, `unknown`;
-- a value too long for its IPTC field, a `|` in `film` or `dev` (it separates the fields of the `UserComment`), a control character;
+- a value too long for its IPTC field, a `|` in `film`, `dev`, `roll` or `lab_no` (it separates the fields of the `UserComment`), a control character;
 - `camera_model` without `camera_make`;
 - a file that is not UTF-8 (with or without BOM), or a `.yaml` file when PyYAML is not installed.
 
@@ -97,6 +104,11 @@ See the `examples/` folder for ready-to-use templates.
 | `lens` | `EXIF:LensModel` | Overwrite if different |
 | `iso` | `EXIF:ISO` | Overwrite if different |
 | `dev`, `notes` | `EXIF:UserComment` | Part of comprehensive `UserComment` string |
+| `roll` | `EXIF:UserComment` + `XMP-photoshop:TransmissionReference` + `IPTC:OriginalTransmissionReference` | As given in the `UserComment`; in the other two (the "Job Identifier" of Lightroom and Capture One) as `Roll 0023`, so that rolls sort: `125-126` becomes `Roll 0125-0126`, other text stays. At most 32 bytes with the word `Roll`. |
+| `lab_no` | `EXIF:UserComment` | Part of comprehensive `UserComment` string, as `Lab: 1005` |
+| `headline` | `XMP-photoshop:Headline` + `IPTC:Headline` | See "Author, copyright, headline, roll" below. At most 256 bytes. |
+| `author` | `EXIF:Artist` + `XMP-dc:Creator` + `IPTC:By-line` | The same; or `--author` for all folders. At most 32 bytes. |
+| `copyright` | `EXIF:Copyright` + `XMP-dc:Rights` + `IPTC:CopyrightNotice` | The same; or `--copyright` for all folders. At most 128 bytes. |
 | `date_precision` | **Not written** | Logged only for reference |
 
 ### Dates
@@ -144,6 +156,25 @@ If `date` is missing, or `date_precision` is `unknown`, none of these tags is to
 
 **Digest.** Photoshop, Lightroom and SilverFast store a digest of the IPTC block next to it (`IPTCDigest`), and take a wrong one as a sign that the IPTC was changed without the XMP. If the digest was right before the run, it is made right again. One that is absent or was already wrong is left as it is. In a TIFF this needs a second pass of ExifTool over the new version.
 
+### Author, copyright, headline, roll
+
+**Where the text comes from.** Usually author and copyright are the same for every roll, so give them once on the command line:
+
+```bash
+python film_metadata_injector.py /path/to/folder --author "Ana Exemplo" --copyright "(c) 2026 Ana Exemplo"
+python film_metadata_injector.py /path/to/folder --copyright-from /path/to/one_of_my_photos.jpg
+```
+
+`--copyright-from` takes the text from the EXIF `Copyright` of a photo that already has it (one you exported from Capture One, say). A folder whose metadata file has its own `author` or `copyright` uses that; `author=none` or `copyright=none` leaves the folder out. If you give neither, nothing is written. The menu keeps both texts in its settings.
+
+**What it never replaces.** Each of these fields goes with the same text into all of its tags, if each tag is blank, already has that text, or holds the one this script wrote earlier (it knows from the backup) — so a correction is applied. If any of them holds another program's text, or `XMP-dc:Rights` exists in another language, the whole field is left as it is, with a warning at every run: writing the other tags would make the file contradict itself. Taking a field out of the metadata file, or changing it to `none`, does not delete what was written; `--restore` does.
+
+**The © sign** is not ASCII. In the few files whose IPTC block is not marked as UTF-8 and holds other text it cannot be written, and the file is refused (see the table above). `(c)` goes into every file.
+
+### Tags that nobody measured
+
+When a scan has no EXIF block, ExifTool creates one with `ExifVersion`, `ColorSpace: Uncalibrated`, `ComponentsConfiguration: Y, Cb, Cr` and `YCbCrPositioning` in it. The script leaves these out: they say nothing true about a scan. (In a JPEG the block also gets the resolution, which comes from the file's own header.)
+
 ### Maker notes
 
 - **SilverFast** writes a small maker note of its own into its TIFFs. ExifTool refuses to write such a file when `camera_make` is Canon, Nikon, Minolta or another make whose own notes it would expect there. The script then writes everything else first, and the `Make` alone in a second step with ExifTool's `-m`, checks that this step changed nothing else and that the note's bytes are the same. As long as the file has such a `Make`:
@@ -162,7 +193,7 @@ If `date` is missing, or `date_precision` is `unknown`, none of these tags is to
 The old scanner info is preserved in `UserComment` as part of a single comprehensive string:
 
 ```
-Film: Kodak Gold 200 | Scanner: NORITSU KOKI QSS-32_33 | Dev: C-41 | Notes: Cycling trip - half frame
+Roll: 23 | Film: Kodak Gold 200 | Scanner: NORITSU KOKI QSS-32_33 | Dev: C-41 | Lab: 1005 | Notes: Cycling trip - half frame
 ```
 
 This makes it easy to read all metadata at a glance while keeping Make/Model clean for software filters.
@@ -279,6 +310,9 @@ python film_metadata_injector.py /path/to/folder \
 | `--recursive` | Recursively process subfolders; each folder with its own metadata file. |
 | `--workers` | Number of parallel workers for EXIF writing. Default: `1` (sequential). Use `4-8` for faster processing on SSDs. |
 | `--include-camera-files` | Also process files made by a camera (with an `ExposureTime` or an `FNumber`), which are skipped by default. For film scanned with a camera. |
+| `--author TEXT` | The author for every folder whose metadata file has none. |
+| `--copyright TEXT` | The copyright text for every folder whose metadata file has none. |
+| `--copyright-from PHOTO` | Take the copyright text from the EXIF `Copyright` of this photo. |
 | `--scanner-threshold` | No longer has any effect (accepted so that old commands still run). |
 | `--timeout` | ExifTool timeout in seconds. Default scales with file size (60s + 1s/MB). |
 | `--replace-usercomment` | Replace a `UserComment` that another program wrote (left as it is by default). |
@@ -333,7 +367,7 @@ The script uses Python's `ThreadPoolExecutor` (same approach as `jxl-photo`), sp
 
 ## Automatic Backup
 
-Before the script writes a file, it saves that file's **managed tags** — the ones it may write: `Make`, `Model`, `ISO`, `LensModel`, `DateTimeOriginal`, `CreateDate` and their `SubSecTime`/`OffsetTime` tags, `UserComment`, IPTC `Keywords`, `DateCreated` and `CodedCharacterSet`, `Photoshop:IPTCDigest`, `XMP-dc:Subject`, `XMP-exif:DateTimeDigitized`, `XMP-exif:DateTimeOriginal`, `XMP-photoshop:DateCreated`, plus `XMPToolkit` and the IPTC record versions that ExifTool changes by itself. Each tag is saved with the page/group it is in (`IFD0:Make`, `ExifIFD:ISO`...) and exactly as ExifTool reads it: `TRUE` stays `TRUE`, `1.50` stays `1.50`, `$`, `@`, `%`, quotes and line breaks stay as they are, and a value that is not valid UTF-8 (Latin-1 from an old scanner program) is kept as its bytes. (What ExifTool's own read leaves out — trailing spaces of `Make`/`Model`, bytes after a NUL, the storage type of `ISO`, the character-code header of `UserComment` — is not kept.) Nothing else is saved: no pixels, no page structure, no tags of other programs — only an identity of the image (see the restore). A backup is 1–4 KB.
+Before the script writes a file, it saves that file's **managed tags** — the ones it may write: `Make`, `Model`, `ISO`, `LensModel`, `DateTimeOriginal`, `CreateDate` and their `SubSecTime`/`OffsetTime` tags, `UserComment`, `Artist`, `Copyright`, IPTC `Keywords`, `DateCreated`, `CodedCharacterSet`, `By-line`, `CopyrightNotice`, `Headline` and `OriginalTransmissionReference`, `Photoshop:IPTCDigest`, `XMP-dc:Subject`, `XMP-dc:Creator`, `XMP-dc:Rights`, `XMP-photoshop:Headline`, `XMP-photoshop:TransmissionReference`, `XMP-exif:DateTimeDigitized`, `XMP-exif:DateTimeOriginal`, `XMP-photoshop:DateCreated`, plus `XMPToolkit` and the IPTC record versions that ExifTool changes by itself. Each tag is saved with the page/group it is in (`IFD0:Make`, `ExifIFD:ISO`...) and exactly as ExifTool reads it: `TRUE` stays `TRUE`, `1.50` stays `1.50`, `$`, `@`, `%`, quotes and line breaks stay as they are, and a value that is not valid UTF-8 (Latin-1 from an old scanner program) is kept as its bytes. (What ExifTool's own read leaves out — trailing spaces of `Make`/`Model`, bytes after a NUL, the storage type of `ISO`, the character-code header of `UserComment` — is not kept.) Nothing else is saved: no pixels, no page structure, no tags of other programs — only an identity of the image (see the restore). A backup is 1–4 KB.
 
 If a value the run would change cannot be written back exactly (for example a `UserComment` in Shift-JIS with an undefined character code, which ExifTool cannot write, an `XMPToolkit` that is not UTF-8, or an XMP date that is not a date), the script does not touch that image and says why.
 
@@ -361,7 +395,7 @@ D:\2017\170401_Film4_Portra160\05000001.jpg
 
 The backup root is `film-metadata-injector-backups` in your user folder, or the folder given with `--backup-root` (the menu asks for it and remembers it). Use the same folder for `--apply` and `--restore`. The script refuses a backup root inside the folder it is processing (also when it is reached through a junction, a link or a `\\?\` path). It cannot know where your whole library ends, so keep the backup root **on another drive**. If you move or rename a roll folder, or the drive letter changes, its backups stay at the old path: move them the same way, or restore before moving. The restore says so when it finds no backup.
 
-**Never overwritten.** Each JSON is plain text. Every run that changes the file appends an entry with the managed tags before the run (`before`), what it means to write (`intended`) and how it left them (`after`); a run that does not change the file (nothing to do, or the write failed) leaves no entry. The first entry's `before` is always the true original. Backups of v1.1.0-dev1 and -dev2 are read, continued and restored as they are; once this version adds an entry to one, the older versions refuse it. The backup is flushed to disk before the image is written. A damaged backup file is never replaced: the script stops for that image and says so.
+**Never overwritten.** Each JSON is plain text. Every run that changes the file appends an entry with the managed tags before the run (`before`), what it means to write (`intended`) and how it left them (`after`); a run that does not change the file (nothing to do, or the write failed) leaves no entry. The first entry's `before` is always the true original. Backups of v1.1.0-dev1 to -dev4 are read, continued and restored as they are; once this version adds an entry to one, the older versions refuse it. The backup is flushed to disk before the image is written. A damaged backup file is never replaced: the script stops for that image and says so.
 
 **One run per image at a time.** While an image is backed up and written (or restored), the script holds a lock file next to its backup (also when the image has only an old v1.0.0 backup, so an `--apply` and a `--restore` of it keep each other out). A second run that reaches the same image at the same time leaves it alone and reports it. The lock disappears with the run, also when it crashes.
 
@@ -437,7 +471,7 @@ Other formats are silently skipped.
 python -m unittest discover -s tests -v
 ```
 
-End-to-end regression suite: it writes real JPEG/TIFF files, runs the script as a subprocess, and reads the result back with ExifTool. `tests/shapes.py` is the table of file shapes and `tests/test_shape_matrix.py` takes every row through dry run, apply, second apply, a changed metadata file, restore and a new apply, on a JPEG, a one-page TIFF and a three-page TIFF; set `FMI_REAL_FIXTURES` to a folder of real scans to run the same steps on copies of them. `tests/test_dates.py` has the date rules, the camera guard and the backup versions; `tests/test_transport.py` the way ExifTool is called and its warnings; `tests/test_ini.py` every kind of mistake in a metadata file, the report and the log; `tests/test_keywords_iptc.py` the keywords, every kind of IPTC block with an ASCII, a Latin and a Japanese film, the digest, `UserComment` and the maker notes. The rest covers re-run convergence on old rolls, `--cleanup-xmp-dtd` vs. `scan_date`, CJK filenames on a cp1252 console, paths and values with `$`, `@`, `%`, `#`, quotes and Japanese, lossless TIFF recompression between runs, TIFFs with an EXIF block on every page, planar-separate TIFFs, keyword deduplication, INI parsing, and (`tests/test_restore_backup.py`) the restore and the backup: multi-page TIFFs (main image + thumbnail + mask) keep their page structure and pixels, other programs' edits survive, unchanged files are not touched, file dates are kept, old backups still restore, long paths and names with `[ ]`, `%` and Japanese, values that are not UTF-8 or look like booleans, files swapped after the run, two runs at once, interrupted runs and damaged backups. TIFFs refused for their metadata shape (EXIF, XMP or IPTC outside IFD0, IPTC2), the check after the write, failed and interrupted restores that exit 1, a second or third IPTC block in the Photoshop data, names with ExifTool's `%c` code, a killed restore, an image held open by another program, Photoshop data and IPTC blocks that ExifTool writes but does not read back, a side file whose image data is not the image's, the lock of an image with only an old backup. Tests that need ExifTool skip themselves when it is not on PATH; those that write TIFFs need tifffile and skip without it. `tests/test_injector.py` uses YAML metadata files, so it needs PyYAML.
+End-to-end regression suite: it writes real JPEG/TIFF files, runs the script as a subprocess, and reads the result back with ExifTool. `tests/shapes.py` is the table of file shapes and `tests/test_shape_matrix.py` takes every row through dry run, apply, second apply, a changed metadata file, restore and a new apply, on a JPEG, a one-page TIFF and a three-page TIFF; set `FMI_REAL_FIXTURES` to a folder of real scans to run the same steps on copies of them. `tests/test_dates.py` has the date rules, the camera guard and the backup versions; `tests/test_transport.py` the way ExifTool is called and its warnings; `tests/test_ini.py` every kind of mistake in a metadata file, the report and the log; `tests/test_keywords_iptc.py` the keywords, every kind of IPTC block with an ASCII, a Latin and a Japanese film, the digest, `UserComment` and the maker notes; `tests/test_new_fields.py` the roll, headline, author and copyright (every row of the shape table also runs once more with all of them). The rest covers re-run convergence on old rolls, `--cleanup-xmp-dtd` vs. `scan_date`, CJK filenames on a cp1252 console, paths and values with `$`, `@`, `%`, `#`, quotes and Japanese, lossless TIFF recompression between runs, TIFFs with an EXIF block on every page, planar-separate TIFFs, keyword deduplication, INI parsing, and (`tests/test_restore_backup.py`) the restore and the backup: multi-page TIFFs (main image + thumbnail + mask) keep their page structure and pixels, other programs' edits survive, unchanged files are not touched, file dates are kept, old backups still restore, long paths and names with `[ ]`, `%` and Japanese, values that are not UTF-8 or look like booleans, files swapped after the run, two runs at once, interrupted runs and damaged backups. TIFFs refused for their metadata shape (EXIF, XMP or IPTC outside IFD0, IPTC2), the check after the write, failed and interrupted restores that exit 1, a second or third IPTC block in the Photoshop data, names with ExifTool's `%c` code, a killed restore, an image held open by another program, Photoshop data and IPTC blocks that ExifTool writes but does not read back, a side file whose image data is not the image's, the lock of an image with only an old backup. Tests that need ExifTool skip themselves when it is not on PATH; those that write TIFFs need tifffile and skip without it. `tests/test_injector.py` uses YAML metadata files, so it needs PyYAML.
 
 The tests create their files in the system temp folder; set `TEMP`/`TMP` to point it at another drive.
 
@@ -473,6 +507,8 @@ With `--details`:
 - [ ] Support for DNG and other scanner RAW formats
 
 ## Version
+
+**v1.1.0-dev5** (2026-12-22, development build) — new fields: `roll`, `lab_no`, `headline`, `author` and `copyright` (also `--author`, `--copyright`, `--copyright-from`); the tags that ExifTool invents for a scan without EXIF are left out. See [BUGS_FIXED.md](BUGS_FIXED.md).
 
 **v1.1.0-dev4** (2026-12-22, development build) — the metadata file and what the run says: a mistake in a metadata file stops that folder, with the reason, and only that one; the dry run names the images that will be refused; one line per folder instead of a table, `--details`, `--report` and `--log`; `camera_make` alone. See [BUGS_FIXED.md](BUGS_FIXED.md).
 

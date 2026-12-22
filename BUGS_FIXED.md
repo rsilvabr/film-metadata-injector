@@ -962,3 +962,23 @@ Regression tests: `tests/test_keywords_iptc.py`, new rows in `tests/shapes.py` +
 - An XMP packet that holds nothing but its toolkit name goes away when ExifTool writes the file; `--restore` then says that it could not give it back.
 - An `IPTC:DateCreated` that is only a year, or a keyword that is not valid UTF-8 in a block marked as UTF-8, refuses the file.
 - Trailing spaces of `Model` (VueScan) and bytes after a NUL in a keyword do not come back with a restore: ExifTool does not read them.
+
+---
+
+## v1.1.0-dev5 — Audit of 2026-12-18, round 5: new fields
+
+### New
+- `roll`, `lab_no`, `headline`, `author`, `copyright` in the metadata file; `--author`, `--copyright` and `--copyright-from PHOTO` for all folders. Another program's text is never replaced; if one tag of a field has it, the whole field is left, with a warning.
+- Backup format 5 (the ten tags of these fields). Records of dev1 to dev4 are continued and restored.
+
+### Bug A5: tags that ExifTool invents were written into scans without EXIF
+**Severity:** LOW
+
+**What it did:** the first EXIF tag of a run also brought `ExifVersion 0232`, `ColorSpace Uncalibrated`, `ComponentsConfiguration Y, Cb, Cr` (false for a TIFF) and, in a JPEG, `YCbCrPositioning`.
+
+**Fix:** they are left out where the file has no EXIF directory of its own. Files written by an earlier version keep them until a restore.
+
+### Known limits
+- A `©` cannot go into an IPTC block that is not marked as UTF-8 and holds other text: the file is refused. `(c)` can.
+- A file whose IPTC block has two headlines, copyright notices or job identifiers is refused (the backup cannot put both back).
+- Without the backups the script does not know its own earlier author, copyright, headline or roll: a correction is not written then, with a warning.

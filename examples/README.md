@@ -68,6 +68,20 @@ The templates include a commented cheat sheet with common cameras, film stocks, 
 **Where it goes:** Part of UserComment  
 **Examples:** `C-41`, `E-6`, `BW`, `FX-39`
 
+### roll, lab_no
+**What they are:** Your number for the roll, and the lab's (optional)  
+**Where they go:** Part of UserComment (`Roll: 23`, `Lab: 1005`). The roll also goes into the Job Identifier (XMP-photoshop:TransmissionReference, IPTC:OriginalTransmissionReference) as `Roll 0023`, so that rolls sort.  
+**Example:** `23`, `125-126`
+
+### headline
+**What it is:** What the roll shows (optional)  
+**Where it goes:** XMP-photoshop:Headline and IPTC:Headline  
+**Example:** `Cycling trip`
+
+### author, copyright
+**What they are:** Your name and copyright text (optional). Give them once for all folders with `--author` and `--copyright`; here only for a folder that differs. `none` leaves the folder out.  
+**Where they go:** EXIF, XMP and IPTC
+
 ### notes
 **What it is:** Any additional notes (optional)  
 **Where it goes:** Part of UserComment  
@@ -78,7 +92,7 @@ The templates include a commented cheat sheet with common cameras, film stocks, 
 The script builds a comprehensive UserComment string:
 
 ```
-Film: Kodak Gold 200 | Scanner: NORITSU KOKI QSS-32_33 | Dev: C-41 | Notes: Cycling trip - half frame
+Roll: 23 | Film: Kodak Gold 200 | Scanner: NORITSU KOKI QSS-32_33 | Dev: C-41 | Lab: 1005 | Notes: Cycling trip - half frame
 ```
 
 This preserves scanner info while keeping Make/Model clean for software filters.

@@ -37,4 +37,7 @@ date_precision:    # roll | exact | unknown
 lens:
 dev:
 scan_date:         # YYYY-MM-DD (when the roll was scanned)
+roll:              # your number for the roll (23, 125-126)
+lab_no:            # the lab's number
+headline:          # what the roll shows
 notes:
