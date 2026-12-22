@@ -350,6 +350,17 @@ class TestIptcDate(DatesCase):  # D11
                           self.apply(img.parent, f"date=2023-03-{day}\n"))
             self.assertEqual(self.tags(img, DTO, shapes.IPTC_DATE), [f"2023:03:{day} 00:00:00", "2022:12:24"])
 
+    def test_a_copy_of_the_roll_date_another_program_adds_is_no_scan_date(self) -> None:
+        """Lightroom writes the date into the IPTC too: the wrong roll date must not become the day of the scan."""
+        img = self.roll()
+        self.apply(img.parent, "date=2023-03-01\n")
+        fmi.run_exiftool_with_args_file(["-overwrite_original", "-IPTC:DateCreated=2023:03:01",
+                                         "-IPTC:TimeCreated=00:00:00+09:00", str(img)])
+        self.assertIn("No changes needed", self.apply(img.parent, "date=2023-03-01\n"))
+        self.apply(img.parent, "date=2023-03-08\n")
+        self.assertEqual(self.tags(img, DTO, CREATE, XMP_DTD, shapes.IPTC_DATE), [shapes.V2, None, None, "2023:03:08"])
+        self.assertEqual(self.restore(img.parent).returncode, 0)
+
     def test_a_day_that_cannot_be_put_back_refuses_the_file(self) -> None:
         img = self.roll(iptc=shapes.dataset(55, "May 2019"))
         raw = img.read_bytes()

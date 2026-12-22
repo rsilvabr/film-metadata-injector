@@ -876,7 +876,7 @@ def date_commands(
             moved = replaced(present, _DTO)
         day = snapshot.get(_IPTC_DATE)
         if (result is not None and moved is None and _IPTC_DATE not in own and _IPTC_DATE not in edited
-                and day != result[:10]):
+                and day != result[:10] and not _says_date(day, present)):  # a copy of the file's date is no scan date
             moved, moved_from = replaced(day, _IPTC_DATE), _IPTC_DATE
         put(_DTO, result if result is not None else present, "date")
         if result is not None:
