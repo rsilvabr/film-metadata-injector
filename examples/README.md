@@ -21,6 +21,7 @@ The templates include a commented cheat sheet with common cameras, film stocks, 
 ### camera_model
 **What it is:** Camera model (e.g., F3, AE-1, Pen-F)  
 **Where it goes:** EXIF:Model  
+**Needs:** a `camera_make`. If you know only the make, leave the model empty: the scanner's Model is then deleted.  
 **Example:** `Pen-F`
 
 ### film
@@ -29,7 +30,8 @@ The templates include a commented cheat sheet with common cameras, film stocks, 
 - EXIF:UserComment (prefixed with "Film: ")
 - IPTC:Keywords (flat, searchable in Lightroom)
 - XMP-dc:Subject (Lightroom/Capture One compatibility)
-**Deduplication:** Use `--dedup-mode preserve` to only append if absent, or `--dedup-mode normalize` (default) to rewrite both IPTC and XMP keyword lists, removing duplicates and keeping them in sync.  
+**Other keywords:** never changed. The film is added where it is missing; a film you correct here replaces the old name.  
+**Limits:** 64 bytes (a Japanese character takes 3), no `|`.  
 **Example:** `Kodak Gold 200`
 
 ### iso
@@ -40,7 +42,7 @@ The templates include a commented cheat sheet with common cameras, film stocks, 
 ### date
 **What it is:** Date the roll was shot (YYYY-MM-DD)  
 **Where it goes:** EXIF:DateTimeOriginal  
-**Special behavior:** If the photo already has a DateTimeOriginal that looks like scanner garbage (before 2015), it gets overwritten. The old date moves to `EXIF:CreateDate` and `XMP-exif:DateTimeDigitized` only if those fields are empty or also garbage, and it is not all zeros.  
+**Special behavior:** It replaces whatever date the scanner left, one second later per frame so the roll keeps its order. A real old date moves to `EXIF:CreateDate` and `XMP-exif:DateTimeDigitized` if those are empty.  
 **Example:** `2023-03-01`
 
 ### date_precision
@@ -83,13 +85,11 @@ This preserves scanner info while keeping Make/Model clean for software filters.
 
 ## YAML vs INI
 
-Use **YAML** if you want:
-- Better readability
-- Future-proofing (supports lists, nested data)
-
 Use **INI** if you want:
-- Quick edits in Notepad
-- Simple `key=value` syntax
+- Quick edits in Notepad (save as UTF-8)
+- Simple `key=value` syntax, nothing to install
+
+Use **YAML** if you already have PyYAML and prefer `key: value`.
 
 Both files are included in this folder as examples.
 
@@ -106,6 +106,7 @@ Both files are included in this folder as examples.
 ## Tips
 
 - **Always run dry-run first:** `python film_metadata_injector.py /path/to/folder`
+- **A mistake in the file** (an unknown key, an impossible date) stops that folder; the run says what is wrong
 - **Backup is automatic:** EXIF metadata is saved as JSON before any changes
 - **Restore if needed:** `python film_metadata_injector.py /path/to/folder --restore`
 - **Parallel processing:** Use `--workers 4` for faster processing on SSDs

@@ -116,7 +116,7 @@ else:
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-__version__ = "1.1.0-dev3"
+__version__ = "1.1.0-dev4"
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".tif", ".tiff"}
 METADATA_FILENAMES = ["film-metadata.yaml", "film-metadata.yml", "film-metadata.ini"]
@@ -3210,7 +3210,7 @@ _DATE_COMPANIONS = {
 
 def _entry_format(entry: Dict[str, Any]) -> int:
     """The backup format of one entry: which managed tags its run read (see BACKUP_FORMAT_VERSION)."""
-    return {"1.1.0-dev1": 2, "1.1.0-dev2": 3}.get(str(entry.get("tool_version")), BACKUP_FORMAT_VERSION)
+    return {"1.1.0-dev1": 2, "1.1.0-dev2": 3, "1.1.0-dev3": 4, "1.1.0-dev4": 4}.get(str(entry.get("tool_version")), BACKUP_FORMAT_VERSION)
 
 
 def _entry_knows(entry: Dict[str, Any], tag: str) -> bool:

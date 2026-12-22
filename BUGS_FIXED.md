@@ -918,3 +918,47 @@ Regression tests: `tests/test_keywords_iptc.py`, new rows in `tests/shapes.py` +
 - Every value a run writes must read back exactly, or the new version is thrown away (before: only the IPTC keywords, and loosely).
 - White space at the end of a value of the metadata file is dropped.
 - Backup format 4 (`IPTC:CodedCharacterSet`, `IPTC:DateCreated`, `Photoshop:IPTCDigest`).
+
+---
+
+## v1.1.0-dev4 — Audit of 2026-12-18, round 4: the metadata file, the report, the menu
+
+### Bug M11 / A8: a metadata file that is not UTF-8 stopped the whole batch
+**Severity:** HIGH
+
+**What it did:** a cp1252, Shift-JIS or UTF-16 file ended the run with a traceback; the folders after it were not processed. A file that could not be parsed was skipped with exit code 0.
+
+**Fix:** the folder is left out, with the reason and the line; the other folders are done; the exit code is 1.
+
+### Bug M8, M9, M10: mistakes in the metadata file were ignored
+**Severity:** MEDIUM
+
+**What it did:** an unknown key (`rol=23`), a key in capitals, a line without `=` and an impossible date or ISO were dropped, some without a word, and the rest of the file was written. Text after a closing quote was lost (`notes="Summer" trip`). `camera_make` without a model left `Canon QSS-32_33` in the file.
+
+**Fix:** one table says what each key may hold. A mistake stops that folder and is named; letter case does not matter; quotes count only around the whole value. `camera_make` alone deletes the scanner's `Model` (it is in the `UserComment`; the restore brings it back), and `camera_model` alone is a mistake.
+
+### The dry run said "would change" for files that `--apply` refused
+**Severity:** MEDIUM
+
+**Fix:** what ExifTool will not write and reading can tell is refused in the dry run too: a file that is not what its name says, damaged EXIF directories, IPTC records out of order, two maker notes, maker notes that ExifTool cannot read with the new `Make`. For a camera's own notes it says that only the write shows it.
+
+### Bug M15: the dry run of a library was thousands of lines long
+**Severity:** LOW
+
+**Fix:** one line per folder and the refusals; `--details`, `--report FILE.csv`, `--log FILE`.
+
+### Bug M13, M18
+**Severity:** LOW
+
+- `*_exiftool_tmp` files that another program's ExifTool left in a roll folder are named (and not touched).
+- The menu asked for a date threshold and a keyword mode that do nothing, offered YAML first although PyYAML may be missing, and ended when the dry run refused a single image. Two workers by default.
+
+### The minors of the round 3 check
+- After the film was corrected to one the file already had, the restore left ExifTool's own IPTC record version or XMP toolkit name behind, and with a Photoshop copy of the IPTC block it failed.
+- A real date 0 to 10 minutes after midnight on the roll's day was taken for the script's own even with a fraction or a time zone, which the script never writes. A fraction, a time zone or a date that a run drops for good is named now.
+- On a roll of v1.0.0, a camera corrected later could end up as "Scanner:" in the `UserComment`.
+
+### Known limits
+- An XMP packet that holds nothing but its toolkit name goes away when ExifTool writes the file; `--restore` then says that it could not give it back.
+- An `IPTC:DateCreated` that is only a year, or a keyword that is not valid UTF-8 in a block marked as UTF-8, refuses the file.
+- Trailing spaces of `Model` (VueScan) and bytes after a NUL in a keyword do not come back with a restore: ExifTool does not read them.
