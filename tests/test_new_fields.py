@@ -199,6 +199,16 @@ class TestCharacterSet(FieldCase):
             self.assertEqual("IPTC:CodedCharacterSet" in self.dump(img), kept)
 
 
+class TestTwice(FieldCase):
+    def test_a_field_that_is_twice_in_the_iptc_refuses_the_file(self) -> None:
+        for i, number in enumerate((103, 105, 116)):
+            block = shapes.V4 + shapes.ds(2, number, b"a") + shapes.ds(2, number, b"b")
+            img = self.roll(folder=f"r{i}", exif=exif_dates(), iptc=block)
+            raw = img.read_bytes()
+            self.assertIn("occurs more than once", self.apply(img.parent, "film=x\n", rc=1))
+            self.assertEqual(img.read_bytes(), raw)
+
+
 class TestBackups(FieldCase):
     def test_a_record_of_dev4_gets_the_new_fields(self) -> None:
         """An older entry never read these tags; the restore still takes them out."""

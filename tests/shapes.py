@@ -315,6 +315,13 @@ ROWS: Dict[str, Row] = {
                                      "digest": CURRENT},
                                     **_follows(), ini=INI.replace("Olympus", "Nikon"),
                                     edited=EDITED.replace("Olympus", "Minolta")),
+    # camera_make alone: the scanner's Model goes, next to a note that needs the two steps (N5).
+    "MN_silverfast_note_make_alone": Row(
+        {"exif": [SILVERFAST_NOTE], "more_ifd0": [text_entry(0x0110, "Perfection V700")]},
+        after={DTO: V, "IFD0:Make": "Minolta", "IFD0:Model": None,
+               "ExifIFD:UserComment": "Film: Kodak Gold 200 | Scanner: EPSON Perfection V700 | Notes: trip"},
+        after_edit={DTO: V2, "IFD0:Make": "Canon", "IFD0:Model": None},
+        ini=INI.replace("Olympus\ncamera_model=Pen-F", "Minolta"), edited=EDITED.replace("Olympus\ncamera_model=Pen-F", "Canon")),
     "D12_no_date": Row({"exif": exif_dates(OLD, SCANNED, "65", "+09:00"),
                         "xmp": xmp_dates(exif_DateTimeOriginal="2019-08-15T15:02:12")},
                        after={DTO: OLD, CREATE: SCANNED, SUB_O: "65", OFF_O: "+09:00", XMP_DTO: OLD},
@@ -432,8 +439,9 @@ ROWS.update({
     "A1_copyright_in_the_xmp": _left("copyright", {"xmp": xmp_rights("Lab")}, {RIGHTS: "Lab"}),
     "A1_author_in_the_iptc": _left("author", {"iptc": UTF8_MARK + V4 + ds(2, 80, "Jos\u00e9".encode()) + ds(2, 80, b"Second")},
                                    {BYLINE: ["Jos\u00e9", "Second"]}),
-    "A1_headline_in_the_iptc": _left("headline", {"iptc": V4 + ds(2, 105, b"Theirs"), "digest": CURRENT},
-                                     {IPTC_HEADLINE: "Theirs"}),
+    # (A block of 20 bytes: one that ExifTool must pad gets a stale digest from a restore, see the README.)
+    "A1_headline_in_the_iptc": _left("headline", {"iptc": V4 + ds(2, 105, b"Their 01"), "digest": CURRENT},
+                                     {IPTC_HEADLINE: "Their 01"}),
     "A1_roll_in_the_xmp": _left("roll", {"xmp": xmp_with(
         "<photoshop:TransmissionReference>Job 5</photoshop:TransmissionReference>")}, {XMP_JOB: "Job 5"}),
     "A1_blank_fields_are_filled": Row(

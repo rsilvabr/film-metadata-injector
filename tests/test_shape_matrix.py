@@ -176,8 +176,11 @@ def _with_new_fields(row: shapes.Row) -> shapes.Row:
     # Text that is not ASCII refuses a file whose IPTC block cannot hold it; test_new_fields.py has that case.
     ascii_only = fmi.iptc_text_state(row.blocks.get("iptc")) == fmi.IPTC_OTHER
     (ini, after), (edited, after_edit) = (shapes.new_fields(ascii_only, e) for e in (False, True))
-    return row._replace(ini=row.ini + ini, edited=row.edited + edited, after={**row.after, **after},
-                        after_edit={**row.after_edit, **after_edit})
+    expected = [{tag: value.replace("Film: ", f"Roll: {roll} | Film: ").replace(" | Notes:", " | Lab: 1005 | Notes:")
+                 if tag == shapes.COMMENT and value.startswith("Film: ") else value for tag, value in step.items()}
+                for step, roll in ((row.after, "23"), (row.after_edit, "125-126"))]
+    return row._replace(ini=row.ini + ini, edited=row.edited + edited, after={**expected[0], **after},
+                        after_edit={**expected[1], **after_edit})
 
 
 def _row_test(name: str, container: str, new_fields: bool = False) -> Callable[[MatrixCase], None]:

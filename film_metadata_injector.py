@@ -583,7 +583,8 @@ def metadata_problem(metadata: Dict[str, Any]) -> Optional[str]:
         written = roll_reference(text) if name == "roll" else text
         size = len(written.encode("utf-8", "replace"))
         if key.limit and size > key.limit:
-            problems.append(f"{name} is {size} bytes long ({written!r}); its IPTC field holds {key.limit} "
+            shown = "" if name == "copyright" else f" ({written!r})"
+            problems.append(f"{name} is {size} bytes long{shown}; its IPTC field holds {key.limit} "
                             "(a Japanese character takes 3)")
         if key.no_bar and "|" in text:
             problems.append(f"{name} has a '|' ({text!r}), which separates the fields of the UserComment")
@@ -1511,11 +1512,11 @@ def iptc_text_problem(state: str, commands: List[Tuple[str, str, str, str]]) -> 
         return "another program changed its IPTC block after this run analysed it; run again"
     if state == IPTC_UTF8 or marked:
         return None
-    text = next((value for field, _, value, _ in commands if _writes_iptc_text(field) and not value.isascii()), None)
-    if text is None:
+    fields = [description for field, _, value, description in commands if _writes_iptc_text(field) and not value.isascii()]
+    if not fields:
         return None
-    return (f"its IPTC block is not marked as UTF-8 and holds other text (Latin, Shift-JIS...), so {text!r} cannot "
-            "be written into it without garbling one of them")
+    return ("its IPTC block is not marked as UTF-8 and holds other text (Latin, Shift-JIS...), so what is not plain "
+            f"ASCII in the {', '.join(fields)} cannot be written into it without garbling one of them")
 
 
 def _check_iptc(data: bytes, where: str) -> None:
