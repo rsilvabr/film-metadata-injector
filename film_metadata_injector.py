@@ -86,7 +86,7 @@ else:
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-__version__ = "1.1.0-dev1"
+__version__ = "1.1.0-dev2"
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".tif", ".tiff"}
 METADATA_FILENAMES = ["film-metadata.yaml", "film-metadata.yml", "film-metadata.ini"]

@@ -800,3 +800,54 @@ The review found that what the round promised works (36 inject + restore runs on
 #### Minors
 - The side file's image data was not checked before it replaced the image: had ExifTool reported success with a cut or damaged side file, the image would have been replaced by it. The apply and the restore now compare the side file's ImageDataHash (and for a TIFF the pixels of page 1) with the image's, and throw the side file away if they differ.
 - An image with only an old (v1.0.0) backup was locked by `--restore` under the temp folder and by `--apply` under the backup root, so an apply and a restore of it at the same time did not keep each other out (and they share the side file). Both take the lock under the backup root now.
+
+---
+
+## v1.1.0-dev2 — Audit of 2026-12-18, round 2: dates
+
+Regression tests: `tests/shapes.py` + `tests/test_shape_matrix.py` (every date state on three containers, through apply, second apply, a changed metadata file and restore), `tests/test_dates.py`, `tests/test_transport.py`.
+
+### Bug B2: the blank dates of the Frontier and the Noritsu blocked the roll's date
+**Severity:** HIGH
+**Location:** `is_scanner_trash()` (removed), date block of `build_exif_commands()` (now `date_commands()`)
+
+**What it did:** a Frontier leaves `    :  :     :  :  ` in `DateTimeOriginal`, a Noritsu 19 spaces. The script did not recognise them as blank, so the roll's date was not written, or the blank was moved into `CreateDate`.
+
+**Fix:** a date without any digit from 1 to 9 is blank (`is_blank_date()`): it is replaced, and never moved.
+
+### Bug B3: the 2015 threshold decided what was a scan date
+**Severity:** HIGH
+**Location:** `is_scanner_trash()`, `--scanner-threshold`
+
+**What it did:** a `DateTimeOriginal` from 2015 or later was taken for the real date of the photo, so on scans of 2016 to 2025 the roll's date was never written. For the same reason a corrected `date` was ignored if the first, wrong one was 2015 or later; and if it was older, the wrong date was moved to `CreateDate` as if it were the scanner's.
+
+**Fix:** the file is a scan, so the roll's date replaces any date the scanner wrote, and a real one moves to `CreateDate` if that is blank. The script reads its own backups to know which dates it wrote itself: those follow the metadata file and are never moved. A date that another program changed after the script is left, with a warning at every run. `--scanner-threshold` is accepted and does nothing.
+
+### Bug M5: tags that contradicted the new date
+**Severity:** MEDIUM
+
+**What it did:** `SubSecTimeOriginal`, `OffsetTimeOriginal`, `XMP-exif:DateTimeOriginal` and `XMP-photoshop:DateCreated` kept the scanner's values, so programs that read XMP first still showed the old date.
+
+**Fix:** the first two are deleted (or moved along with the old date), the XMP copies are set to the new date where the file has them. All four are in the backup (format 3). `IPTC:DateCreated` is left for the next round.
+
+### Bug M2: a camera photo in a roll folder got the roll's data
+**Severity:** MEDIUM
+
+**Fix:** a file with an `ExposureTime` or an `FNumber` is skipped with a warning and counted apart. `--include-camera-files` processes it.
+
+### M6: a lab with a wrong clock
+The script cannot tell a wrong scan date from a right one. Documented: `scan_date` in the metadata file replaces it.
+
+### ExifTool's warnings went unseen
+**Severity:** HIGH
+
+**What it did:** ExifTool ends with success when it writes `?` for characters an IPTC block cannot hold, or cuts a long keyword, and only prints a warning. The script did not show it.
+
+**Fix:** any warning but ExifTool's own `[minor]` ones throws the new version away: the image stays as it was, the run shows the warning and exits with code 1. Until the next round this means that a film name in Japanese is refused on files whose IPTC block is not marked as UTF-8 (or that have none).
+
+### Also changed
+- Frames get one second each, by file name, so that a roll sorts in its order (`date` with a time: written as given).
+- The arguments go to ExifTool through its standard input. The temporary argument file failed when the TEMP folder's path had characters outside the system's code page.
+- An image whose tags another program changes between the analysis and the write is left alone ("Run again").
+- An XMP date that ExifTool could not write back exactly, a `DateTimeOriginal` that is neither a date nor blank, an EXIF date outside the ExifIFD, and a BigTIFF are refused with the reason, in the dry run too.
+- The dry run counts the files the run would refuse as failures (exit code 1).
