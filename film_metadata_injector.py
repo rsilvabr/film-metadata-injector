@@ -123,6 +123,7 @@ MANAGED_TAGS: Dict[str, str] = {
     "EXIF:SubSecTimeDigitized": "-EXIF:SubSecTimeDigitized=",
     "EXIF:OffsetTimeDigitized": "-EXIF:OffsetTimeDigitized=",
     "EXIF:UserComment": "-EXIF:UserComment=",
+    "IPTC:CodedCharacterSet": "-IPTC:CodedCharacterSet=",
     "IPTC:Keywords": "-IPTC:Keywords=",
     "XMP:Subject": "-XMP-dc:Subject=",
     "XMP:DateTimeDigitized": "-XMP-exif:DateTimeDigitized=",
@@ -145,6 +146,7 @@ SNAPSHOT_READ_ARGS: List[str] = [
     "-EXIF:SubSecTimeDigitized",
     "-EXIF:OffsetTimeDigitized",
     "-EXIF:UserComment",
+    "-IPTC:CodedCharacterSet",
     "-IPTC:Keywords",
     "-XMP-dc:Subject",
     "-XMP-exif:DateTimeDigitized",
@@ -1082,6 +1084,84 @@ def iptc_damage(data: bytes) -> Optional[str]:
     return None
 
 
+def iptc_datasets(data: bytes) -> List[Tuple[int, int, bytes]]:
+    """(record, dataset number, value) of every dataset of an undamaged IPTC block (iptc_damage)."""
+    out = []
+    q = 0
+    while q + 5 <= len(data) and data[q] == 0x1C:
+        record, number, n = data[q + 1], data[q + 2], struct.unpack(">H", data[q + 3:q + 5])[0]
+        q += 5
+        if n & 0x8000:
+            k = n & 0x7FFF
+            n, q = int.from_bytes(data[q:q + k], "big"), q + k
+        out.append((record, number, data[q:q + n]))
+        q += n
+    return out
+
+
+# What an IPTC block says about its text (iptc_text_state).
+IPTC_NONE, IPTC_UTF8, IPTC_ASCII, IPTC_OTHER = "none", "utf8", "ascii-unmarked", "other"
+
+
+def iptc_text_state(block: Optional[bytes]) -> str:
+    """
+    How a file's IPTC block holds text: IPTC_NONE (no block, or an empty
+    one), IPTC_UTF8 (marked as UTF-8 before its first text), IPTC_ASCII (no
+    mark, and every byte is ASCII, so it reads the same with or without one),
+    IPTC_OTHER (another mark, or none and bytes that are not ASCII: ExifTool
+    takes them for Latin, whatever they are).
+    """
+    datasets = iptc_datasets(block or b"")
+    if not datasets:
+        return IPTC_NONE
+    marks = [i for i, (record, number, _) in enumerate(datasets) if (record, number) == (1, 90)]
+    if marks:
+        first_text = next((i for i, (record, _, _) in enumerate(datasets) if record != 1), len(datasets))
+        utf8 = all(datasets[i][2] == b"\x1b%G" and i < first_text for i in marks)
+        return IPTC_UTF8 if utf8 else IPTC_OTHER
+    return IPTC_ASCII if all(value.isascii() for _, _, value in datasets) else IPTC_OTHER
+
+
+_IPTC_MARK = "-IPTC:CodedCharacterSet"
+IPTC_MARK_TAG, IPTC_KEYWORDS_TAG = "IPTC:CodedCharacterSet", "IPTC:Keywords"
+
+
+def iptc_mark_commands(state: str, commands: List[Tuple[str, str, str, str]]) -> List[Tuple[str, str, str, str]]:
+    """
+    The command that marks the IPTC block as UTF-8, if these commands need
+    it: for a new block, and for text that is not ASCII in a block that is
+    all ASCII and has no mark. A mark on any other block would change how
+    the text already in it reads.
+    """
+    text = [value for field, _, value, _ in commands if _writes_iptc_text(field)]
+    if text and (state == IPTC_NONE or (state == IPTC_ASCII and not all(value.isascii() for value in text))):
+        return [(_IPTC_MARK, "", "UTF8", "IPTC text is UTF-8")]
+    return []
+
+
+def _writes_iptc_text(field: str) -> bool:
+    return field.startswith("-IPTC:Keywords") and not field.endswith("-=")
+
+
+def iptc_text_problem(state: str, commands: List[Tuple[str, str, str, str]]) -> Optional[str]:
+    """
+    Why these commands must not be written into an IPTC block in this state
+    (None if they may): text that is not ASCII needs a block that is, or can
+    be, marked as UTF-8 (ExifTool would write "?" or Latin bytes), and only
+    a new or an all-ASCII block can get the mark.
+    """
+    marked = any(field == _IPTC_MARK for field, _, _, _ in commands)
+    if marked and state not in (IPTC_NONE, IPTC_ASCII):
+        return "another program changed its IPTC block after this run analysed it; run again"
+    if state == IPTC_UTF8 or marked:
+        return None
+    text = next((value for field, _, value, _ in commands if _writes_iptc_text(field) and not value.isascii()), None)
+    if text is None:
+        return None
+    return (f"its IPTC block is not marked as UTF-8 and holds other text (Latin, Shift-JIS...), so {text!r} cannot "
+            "be written into it without garbling one of them")
+
+
 def _check_iptc(data: bytes, where: str) -> None:
     damage = iptc_damage(data)
     if damage:
@@ -1132,8 +1212,12 @@ def _irb_resources(data: bytes, where: str = "") -> List[Tuple[int, bytes]]:
     return out
 
 
-def _tiff_layout(f: Any, head: bytes) -> List[Tuple[str, str]]:
-    """(where, block) of every metadata block of a TIFF: IFD0, IFD1... (the pages) and their SubIFDs."""
+def _tiff_layout(f: Any, head: bytes, iptc: List[bytes]) -> List[Tuple[str, str]]:
+    """
+    (where, block) of every metadata block of a TIFF: IFD0, IFD1... (the
+    pages) and their SubIFDs. The bytes of every IPTC block of an IFD are
+    added to iptc.
+    """
     e = "<" if head[:2] == b"II" else ">"
     magic = struct.unpack(e + "H", head[2:4])[0]
     if magic == 42:
@@ -1194,6 +1278,7 @@ def _tiff_layout(f: Any, head: bytes) -> List[Tuple[str, str]]:
         if _TIFF_IPTC in tags:
             _check_iptc(tags[_TIFF_IPTC][2], f"in {where}")
             blocks.append((where, "IPTC"))
+            iptc.append(tags[_TIFF_IPTC][2])
         if _TIFF_IRB in tags:
             resources = _irb_resources(tags[_TIFF_IRB][2], f" of {where}")
             for rid, data in resources:
@@ -1225,8 +1310,11 @@ def _tiff_layout(f: Any, head: bytes) -> List[Tuple[str, str]]:
     return blocks
 
 
-def _jpeg_layout(f: Any) -> List[Tuple[str, str]]:
-    """(where, block) of every metadata block of a JPEG, up to the image data."""
+def _jpeg_layout(f: Any, iptc: List[bytes]) -> List[Tuple[str, str]]:
+    """
+    (where, block) of every metadata block of a JPEG, up to the image data.
+    The bytes of every IPTC block are added to iptc.
+    """
     blocks: List[Tuple[str, str]] = []
     photoshop = b""
     f.seek(2)
@@ -1272,37 +1360,40 @@ def _jpeg_layout(f: Any) -> List[Tuple[str, str]]:
     if photoshop:
         # One entry per resource: two IPTC resources (in one APP13 segment or
         # in two) are two IPTC blocks, which layout_problem refuses.
-        for rid, _ in _irb_resources(photoshop, " (APP13)"):
+        for rid, body in _irb_resources(photoshop, " (APP13)"):
             if rid == 0x0404:
                 blocks.append(("APP13", "IPTC"))
+                iptc.append(body)
             elif rid == 0x0424:
                 blocks.append(("APP13", "IRB-XMP"))
     return blocks
 
 
-def metadata_layout(path: Path) -> Tuple[str, List[Tuple[str, str]]]:
+def metadata_layout(path: Path, iptc: Optional[List[bytes]] = None) -> Tuple[str, List[Tuple[str, str]]]:
     """
     Where a file's EXIF, XMP and IPTC blocks are, read from its own structure
     (ExifTool's JSON cannot tell): ("tiff" | "jpeg" | "", [(where, block)...]).
     A TIFF: every IFD of the main chain (IFD0 = page 1, IFD1...) and their
     SubIFDs, with EXIF (tag 34665), XMP (700), IPTC (33723) and the IPTC and
     XMP inside a Photoshop block (34377). A JPEG: its APP1 and APP13 segments.
-    Raises LayoutError if the structure cannot be read, LayoutRefused (a
+    The bytes of the IPTC blocks are added to iptc, if given: a file in a
+    shape that layout_problem accepts has at most one. Raises LayoutError if the structure cannot be read, LayoutRefused (a
     LayoutError) if it holds a block ExifTool would write but not read back,
     OSError if the file cannot be read.
     """
+    iptc = [] if iptc is None else iptc
     with open(path, "rb") as f:
         head = f.read(16)
         if head[:4] in (b"II+\0", b"MM\0+"):
             raise LayoutRefused("it is a BigTIFF, which ExifTool cannot write")
         if head[:2] in (b"II", b"MM") and len(head) >= 8:
             try:
-                return "tiff", _tiff_layout(f, head)
+                return "tiff", _tiff_layout(f, head, iptc)
             except struct.error as exc:
                 raise LayoutError(str(exc))
         if head[:2] == b"\xff\xd8":
             try:
-                return "jpeg", _jpeg_layout(f)
+                return "jpeg", _jpeg_layout(f, iptc)
             except struct.error as exc:
                 raise LayoutError(str(exc))
         return "", []
@@ -1574,6 +1665,7 @@ def read_tag_snapshot(
     check_shape: bool = True,
     layout: Optional[Tuple[str, List[Tuple[str, str]]]] = None,
     extra: Tuple[str, ...] = (),
+    iptc: Optional[List[bytes]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     The managed tags (and their side-effect tags) of one image, keyed by
@@ -1594,10 +1686,11 @@ def read_tag_snapshot(
     (ExifTool's IPTC2) that is not a TIFF's copy of the first, or a third
     one, a structure. Such a file must not be written. layout: the file's
     metadata_layout when the caller has read it already (check_shape=False).
+    iptc: gets the bytes of its IPTC block (with check_shape).
     """
     if check_shape:
         try:
-            layout = metadata_layout(Path(image_path))
+            layout = metadata_layout(Path(image_path), iptc)
             problem = layout_problem(*layout)
         except LayoutError as exc:
             problem = layout_error_text(exc)
@@ -1836,6 +1929,7 @@ _COMMAND_TARGETS: Dict[str, str] = {
     "-XMP-exif:DateTimeDigitized=": "XMP-exif:DateTimeDigitized",
     "-XMP-exif:DateTimeOriginal": "XMP-exif:DateTimeOriginal",
     "-XMP-photoshop:DateCreated": "XMP-photoshop:DateCreated",
+    _IPTC_MARK: "IPTC:CodedCharacterSet",
     "-IPTC:Keywords=": "IPTC:Keywords",
     "-IPTC:Keywords+=": "IPTC:Keywords",
     "-IPTC:Keywords-=": "IPTC:Keywords",
@@ -1880,8 +1974,12 @@ def intended_values(
                 replaced.add(tag)
             state[tag] = current + ([new_val] if new_val else [])
         else:
-            state[tag] = [new_val] if new_val else []
+            state[tag] = [_RAW_VALUES.get((field, new_val), new_val)] if new_val else []
     return {tag: _single(items) for tag, items in state.items()}
+
+
+# Values that ExifTool converts when it writes them: what they read back as.
+_RAW_VALUES = {(_IPTC_MARK, "UTF8"): "\x1b%G"}
 
 
 def _block(tag: str) -> str:
@@ -2245,7 +2343,8 @@ def _backup_and_apply_locked(
         logger.error(f"'{img_path.name}' was not changed: the structure of its metadata blocks "
                      f"cannot be read ({exc}).")
         return FAILED
-    before = read_tag_snapshot(img_path, timeout, with_hash=True)
+    iptc: List[bytes] = []
+    before = read_tag_snapshot(img_path, timeout, with_hash=True, iptc=iptc)
     if before is None:
         logger.error(f"'{img_path.name}' was not changed: its tags could not be read for the backup.")
         return FAILED
@@ -2258,7 +2357,8 @@ def _backup_and_apply_locked(
         return FAILED
 
     intended = intended_values(before, commands)
-    problem = restore_problem(before, intended)
+    problem = (iptc_text_problem(iptc_text_state(iptc[0] if iptc else None), commands)
+               or restore_problem(before, intended))
     if problem:
         logger.error(f"'{img_path.name}' was not changed: {problem}.")
         return FAILED
@@ -2760,6 +2860,16 @@ def _restore_args(
     return args
 
 
+def _needs_iptc_mark(block: bytes, targets: Dict[str, Tuple[Any, bool]]) -> bool:
+    """Whether an IPTC block still holds text that is not ASCII once the restore has put back its targets."""
+    if IPTC_KEYWORDS_TAG in targets:
+        words = _items(targets[IPTC_KEYWORDS_TAG][0])
+        if any(not isinstance(word, str) or not word.isascii() for word in words):
+            return True
+    return any(not value.isascii() for record, number, value in iptc_datasets(block)
+               if not ((record, number) == (2, 25) and IPTC_KEYWORDS_TAG in targets))
+
+
 def _held_side_tags(targets: Dict[str, Any]) -> List[str]:
     """Side-effect tags of a block the restore rewrites, that it does not restore itself."""
     return [
@@ -2833,7 +2943,8 @@ def _restore_image_locked(
 
     # With the image-data hash: it identifies the image for the backup's runs,
     # and the restored version must have the same image data (see below).
-    current = read_tag_snapshot(img_path, timeout, with_hash=True)
+    iptc: List[bytes] = []
+    current = read_tag_snapshot(img_path, timeout, with_hash=True, iptc=iptc)
     if current is None:
         return "failed"
     current_hash = current.pop(IMAGE_HASH_KEY, "")
@@ -2931,6 +3042,12 @@ def _restore_image_locked(
         if not restoring or leaving:
             del targets[side_tag]
             held.append(side_tag)
+    if IPTC_MARK_TAG in targets and targets[IPTC_MARK_TAG][0] is None and (
+            any(_block(t) == "IPTC:" for t in left) or _needs_iptc_mark(iptc[0] if iptc else b"", targets)):
+        # The mark this tool added stays as long as another program's text needs it.
+        del targets[IPTC_MARK_TAG]
+        held.append(IPTC_MARK_TAG)
+        logger.info(f"{img_path.name}: its IPTC block stays marked as UTF-8: another program wrote text into it.")
 
     def not_back(after: Dict[str, Any]) -> str:
         # An interrupted run left a tag that holds neither its old value nor
@@ -3321,6 +3438,14 @@ def _print_plain_table(changes: List[Tuple[Path, str, str, str, str]]) -> None:
 # ---------------------------------------------------------------------------
 # Folder processing
 # ---------------------------------------------------------------------------
+def in_write_order(commands: List[Tuple[str, str, str, str]]) -> List[Tuple[str, str, str, str]]:
+    """The commands block by block: EXIF, XMP, IPTC (its character set first)."""
+    def place(command: Tuple[str, str, str, str]) -> int:
+        field = command[0]
+        return 3 if field == _IPTC_MARK else 4 if field.startswith("-IPTC:") else 2 if field.startswith("-XMP") else 1
+    return sorted(commands, key=place)
+
+
 class AnalysisOptions(NamedTuple):
     """The choices that decide what is written to an image. images: how many the folder has."""
 
@@ -3360,7 +3485,8 @@ def analyse_image(
     far as it can be told without writing, so the dry run names it.
     """
     failed = Analysis(ANALYSIS_FAILED, [], {})
-    snapshot = read_tag_snapshot(img_path, options.timeout, extra=tuple(CAMERA_TAGS))
+    iptc: List[bytes] = []
+    snapshot = read_tag_snapshot(img_path, options.timeout, extra=tuple(CAMERA_TAGS), iptc=iptc)
     if snapshot is None:
         return failed  # read_tag_snapshot said why
     camera = [t for t in CAMERA_TAGS if "@" + t in snapshot]
@@ -3387,8 +3513,11 @@ def analyse_image(
         logger.error(f"'{img_path.name}' was not changed: {exc}.")
         return failed
     commands += build_exif_commands(metadata, snapshot, tool_added)
+    state = iptc_text_state(iptc[0] if iptc else None)
+    commands = in_write_order(commands + iptc_mark_commands(state, commands))
     if commands:
-        problem = restore_problem(snapshot, intended_values(snapshot, commands))
+        problem = (iptc_text_problem(state, commands)
+                   or restore_problem(snapshot, intended_values(snapshot, commands)))
         if problem:
             logger.error(f"'{img_path.name}' was not changed: {problem}.")
             return failed
@@ -3398,6 +3527,18 @@ def analyse_image(
                 logger.error(_no_pixels_text(img_path, problem))
                 return failed
     return Analysis(ANALYSED, commands, snapshot)
+
+
+def metadata_problem(metadata: Dict[str, Any]) -> Optional[str]:
+    """Why this metadata file must not be applied to its folder (None if it may)."""
+    film = _text(metadata.get("film"))
+    size = len(film.encode("utf-8"))
+    if size > IPTC_KEYWORD_LIMIT:
+        return (f"film is {size} bytes long ({film!r}); an IPTC keyword holds {IPTC_KEYWORD_LIMIT} "
+                "(a Japanese character takes 3)")
+    if "|" in film:
+        return f"film has a '|' ({film!r}), which separates the fields of the UserComment"
+    return None
 
 
 def process_folder(
@@ -3420,6 +3561,11 @@ def process_folder(
     if not images:
         logger.info(f"No images found in: {folder}")
         return 0, 0, 0
+
+    problem = metadata_problem(metadata)
+    if problem:
+        logger.error(f"Nothing written in {folder}: {problem}.")
+        return 0, len(images), 0
 
     timeout = _compute_timeout(images, timeout_override)
     logger.debug(f"Using ExifTool timeout of {timeout}s for {folder.name}")

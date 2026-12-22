@@ -8,17 +8,20 @@ here are the full grid of IPTC blocks and the rules seen from several runs.
 Run:  python -m unittest discover -s tests -v
 """
 
+import contextlib
+import io
 import shutil
+import struct
 import sys
 import unicodedata
 import unittest
 from pathlib import Path
-from typing import Any, List
+from typing import Any, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from shapes import exif_dates  # noqa: E402
 from test_dates import DatesCase  # noqa: E402
-from test_restore_backup import raw_value  # noqa: E402
+from test_restore_backup import HAS_TIFFFILE, raw_value  # noqa: E402
 
 import film_metadata_injector as fmi  # noqa: E402
 
@@ -29,6 +32,23 @@ class TextCase(DatesCase):
     def edit(self, img: Path, *args: str) -> None:
         """Another program."""
         fmi.run_exiftool_with_args_file(["-overwrite_original", "-P", *args, str(img)])
+
+    def run_here(self, folder: Path, **metadata: str) -> Any:
+        """A run in this process: (modified, failed, skipped), and what it logged."""
+        with self.assertLogs("film_metadata_injector", "INFO") as logs, contextlib.redirect_stdout(io.StringIO()):
+            counts = fmi.process_folder(folder, metadata, True, backup_root=self.backups)
+        return counts, "\n".join(logs.output)
+
+    def restore_here(self, folder: Path) -> Any:
+        """(restored, failed, backups found), and what it logged."""
+        with self.assertLogs("film_metadata_injector", "INFO") as logs:
+            counts = fmi.restore_folder(folder, self.backups)
+        return counts, "\n".join(logs.output)
+
+    def block(self, img: Path) -> Optional[bytes]:
+        blocks: List[bytes] = []
+        fmi.metadata_layout(img, blocks)
+        return blocks[0] if blocks else None
 
     def keywords(self, img: Path) -> Any:
         """(IPTC, XMP) keyword lists, exactly as they are in the file."""
@@ -148,6 +168,147 @@ class TestKeywords(TextCase):
         self.assertEqual(after(["o1", "A", "o2"], ("-=", "o2"), ("-=", "o1"), ("+=", "n1"), ("+=", "n2")), ["n1", "n2", "A"])
         self.assertEqual(after("old", ("-=", "old")), None)
         self.assertEqual(after(None, ("-=", "old"), ("+=", "new")), "new")
+
+
+def ds(record: int, number: int, value: bytes) -> bytes:
+    return bytes([0x1C, record, number]) + struct.pack(">H", len(value)) + value
+
+
+UTF8_MARK, V4 = ds(1, 90, b"\x1b%G"), ds(2, 0, b"\0\x04")
+CAFE, FUJI = "Caf\u00e9 100", "Fuji \u696d\u52d9\u7528400"
+
+
+def text_block(encoding: str, mark: bytes = b"") -> bytes:
+    """Another program's IPTC block: two keywords, a time, a city, a caption."""
+    city, caption = ("Sendai", "beach") if encoding == "ascii" else ("Bragan\u00e7a", "A\u00e7a\u00ed")
+    if encoding == "shift_jis":
+        city, caption = "\u4ed9\u53f0", "\u590f\u306e\u6d77"
+    return (mark + V4 + ds(2, 25, caption.encode(encoding)) + ds(2, 25, b"x, y") + ds(2, 60, b"150212")
+            + ds(2, 90, city.encode(encoding)) + ds(2, 120, caption.encode(encoding)))
+
+
+# The blocks of section 4.3 of the plan: id -> (block, its state, whether text that is not ASCII can go in).
+BLOCKS = {
+    "I0_none": (None, fmi.IPTC_NONE, True),
+    "I1_utf8": (text_block("utf-8", ds(1, 0, b"\0\x04") + UTF8_MARK), fmi.IPTC_UTF8, True),
+    "I1e_lightroom_empty": (UTF8_MARK + ds(2, 0, b"\0\0"), fmi.IPTC_UTF8, True),
+    "I2_ascii": (text_block("ascii"), fmi.IPTC_ASCII, True),
+    "I2_silverfast_date": (ds(2, 55, b"20190508") + b"\0" * 3, fmi.IPTC_ASCII, True),
+    "I3_latin": (text_block("latin-1"), fmi.IPTC_OTHER, False),
+    "I3_shift_jis": (text_block("shift_jis"), fmi.IPTC_OTHER, False),
+    "I3_unmarked_utf8": (text_block("utf-8"), fmi.IPTC_OTHER, False),
+    "I3_binary_dataset": (text_block("ascii") + ds(2, 202, b"\xff\xd8\0\1"), fmi.IPTC_OTHER, False),
+    "I4_latin_mark": (text_block("latin-1", ds(1, 90, b"\x1b.A")), fmi.IPTC_OTHER, False),
+    "I5_over_the_limit": (V4 + ds(2, 25, b"K" * 80) + ds(2, 90, b"C" * 40), fmi.IPTC_ASCII, True),
+}
+
+
+class TestCharset(TextCase):
+    """Every kind of IPTC block x ASCII, Latin and Japanese film x JPEG and TIFF."""
+
+    def check(self, name: str, file_name: str) -> None:
+        block, state, takes_all = BLOCKS[name]
+        self.assertEqual(fmi.iptc_text_state(block), state)
+        for i, film in enumerate((GOLD, CAFE, FUJI)):
+            with self.subTest(film):
+                img = self.roll(file_name, f"r{i}", iptc=block)
+                folder, raw, before = img.parent, img.read_bytes(), self.dump(img)
+                old = fmi.iptc_datasets(block or b"")
+                counts, log = self.run_here(folder, film=film)
+                if not (takes_all or film.isascii()):
+                    self.assertEqual(counts, (0, 1, 0), log)
+                    self.assertIn("is not marked as UTF-8 and holds other text", log)
+                    self.assertEqual(img.read_bytes(), raw)
+                    self.assertFalse(fmi.backup_path_for(img, self.backups).exists())
+                    continue
+                self.assertEqual(counts, (1, 0, 0), log)
+                new = fmi.iptc_datasets(self.block(img))
+                mark = state == fmi.IPTC_NONE or (state == fmi.IPTC_ASCII and not film.isascii())
+                added = [(2, 25, film.encode("utf-8"))] + [(1, 90, b"\x1b%G")] * mark
+                for item in added:
+                    self.assertIn(item, new)
+                    new.remove(item)
+                # ExifTool adds a record version where it is missing; all else is as it was, in order.
+                self.assertEqual([d for d in new if d in old or d[1] != 0], old)
+                self.assertEqual(self.keywords(img)[1], [film])
+                self.assertEqual(self.keywords(img)[0][-1], film)
+                self.assertEqual(self.run_here(folder, film=film)[0], (0, 0, 0))
+                self.assertEqual(self.run_here(folder, film=PORTRA)[0], (1, 0, 0))
+                self.assertEqual(self.keywords(img)[1], [PORTRA])
+                self.assertEqual(self.keywords(img)[0][-1], PORTRA)
+                self.assertEqual(self.run_here(folder, film=PORTRA)[0], (0, 0, 0))
+                self.assertEqual(self.restore_here(folder)[0], (1, 0, 1))
+                self.assert_same_file(before, img, "restore")
+                # Byte for byte. (A TIFF's block is padded to 4 bytes; the padding of a JPEG's is not kept.)
+                self.assertEqual(self.block(img), None if block is None else block + b"\0" * (-len(block) % 4)
+                                 if file_name.endswith("tif") else b"".join(ds(*d) for d in old))
+
+    def test_more_states(self) -> None:
+        for block, state in ((b"", fmi.IPTC_NONE), (b"\0" * 4, fmi.IPTC_NONE), (V4, fmi.IPTC_ASCII),
+                             (UTF8_MARK, fmi.IPTC_UTF8), (UTF8_MARK + UTF8_MARK, fmi.IPTC_UTF8),
+                             (UTF8_MARK + ds(1, 90, b"\x1b.A") + V4, fmi.IPTC_OTHER),
+                             (V4 + ds(2, 25, b"a") + UTF8_MARK, fmi.IPTC_OTHER),
+                             (ds(2, 120, b"a" * 200), fmi.IPTC_ASCII)):  # the length byte is over 0x7F, the text is not
+            self.assertEqual(fmi.iptc_text_state(block), state, block)
+
+    def test_film_the_iptc_field_cannot_hold(self) -> None:
+        """Seen before any image is opened; exactly 64 bytes are fine."""
+        for i, (film, reason) in enumerate((("F" * 64, ""), ("F" * 65, "65 bytes"), ("\u696d" * 21 + "a", ""),
+                                            ("\u696d" * 22, "66 bytes"), ("Fuji | 400", "'|'"))):
+            with self.subTest(film):
+                img = self.roll(folder=f"r{i}")
+                raw = img.read_bytes()
+                (img.parent / "b.jpg").write_bytes(b"not an image")
+                output = self.apply(img.parent, f"film={film}\niso=200\n", rc=1)
+                if reason:
+                    self.assertIn(reason, output)
+                    self.assertIn("Total images with failures: 2", output)
+                    self.assertNotIn("b.jpg", output)
+                    self.assertEqual(img.read_bytes(), raw)
+                else:
+                    self.assertEqual(self.keywords(img), ([film], [film]))
+
+    def test_the_mark_stays_for_another_programs_text(self) -> None:
+        """A restore takes the tool's UTF-8 mark away only if no other text needs it."""
+        for i, (args, kept) in enumerate(((["-IPTC:City=\u4ed9\u53f0"], True), (["-IPTC:City=Sendai"], False),
+                                          (["-IPTC:Keywords+=\u4ed9\u53f0"], True), (["-IPTC:Keywords+=a"], True))):
+            for block in (None, BLOCKS["I2_ascii"][0]):
+                with self.subTest(args=args, block=block):
+                    img = self.roll(folder=f"r{i}{block is None}", iptc=block)
+                    self.assertEqual(self.run_here(img.parent, film=FUJI)[0], (1, 0, 0))
+                    self.edit(img, *args)
+                    city = self.dump(img).get("IPTC:City")
+                    for _ in range(2):
+                        self.restore_here(img.parent)
+                        tags = self.dump(img)
+                        self.assertEqual(tags.get("IPTC:City"), city)
+                        self.assertEqual("IPTC:CodedCharacterSet" in tags, kept)
+                    self.assertEqual(self.run_here(img.parent, film=GOLD)[1].count("ERROR"), 0)
+                    self.assertEqual(self.dump(img).get("IPTC:City"), city)
+
+    def test_block_changed_between_the_analysis_and_the_write(self) -> None:
+        """City is not in the backup, so only the block itself tells."""
+        img = self.roll(iptc=BLOCKS["I2_ascii"][0])
+        analysis = fmi.analyse_image(img, {"film": FUJI}, 0, self.backups, fmi.AnalysisOptions())
+        self.edit(img, "-IPTC:City=Bragan\u00e7a")
+        raw = img.read_bytes()
+        with self.assertLogs("film_metadata_injector", "ERROR") as logs:
+            result = fmi.backup_and_apply(img, analysis.commands, self.backups, analysed=analysis.snapshot)
+        self.assertEqual((result, img.read_bytes()), (fmi.FAILED, raw))
+        self.assertIn("run again", logs.output[0])
+
+
+def _charset_test(name: str, file_name: str) -> Any:
+    def test(self: TestCharset) -> None:
+        if file_name.endswith("tif") and not HAS_TIFFFILE:
+            self.skipTest("tifffile not installed")
+        self.check(name, file_name)
+    return test
+
+
+for _name in BLOCKS:
+    for _file_name in ("a.jpg", "a.tif"):
+        setattr(TestCharset, f"test_{_name}__{_file_name[2:]}", _charset_test(_name, _file_name))
 
 
 if __name__ == "__main__":
