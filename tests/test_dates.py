@@ -14,11 +14,12 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import shapes  # noqa: E402
 from shapes import CREATE, DTO, OLD, SCANNED, XMP_CREATED, XMP_DTD, XMP_DTO, exif_dates  # noqa: E402
-from test_restore_backup import RestoreTestCase, raw_value  # noqa: E402
+from test_restore_backup import HAS_TIFFFILE, RestoreTestCase, raw_value  # noqa: E402
 
 import film_metadata_injector as fmi  # noqa: E402
 
@@ -285,14 +286,78 @@ class TestFrameSeconds(DatesCase):
         self.assertEqual(fmi.frame_datetime("1960-12-31", 0), "1960:12:31 00:00:00")
 
 
-class TestCompanions(DatesCase):
-    def test_iptc_date_is_not_touched_yet(self) -> None:  # D11, until the IPTC round
-        block = shapes.dataset(55, "20190508") + shapes.dataset(60, "150212") + b"\0" * 5
-        img = self.roll(iptc=block)
-        self.apply(img.parent, "date=2023-03-01\niso=200\n")
-        self.assertEqual(self.tags(img, DTO), [shapes.V])
+class TestIptcDate(DatesCase):  # D11
+    def test_the_day_follows_and_the_time_is_never_written(self) -> None:
+        for time in ("", "150212", "150212+0100"):
+            with self.subTest(time):
+                block = b"".join([shapes.dataset(55, "20190508"), shapes.dataset(60, time) if time else b"",
+                                  shapes.dataset(90, "Sendai")])
+                img = self.roll(folder=f"r{len(time)}", iptc=block)
+                before = self.dump(img)
+                for day, moved in (("01", True), ("08", True)):
+                    self.apply(img.parent, f"date=2023-03-{day}\n")
+                    self.assertEqual(self.tags(img, DTO, CREATE, XMP_DTD),
+                                     [f"2023:03:{day} 00:00:00", shapes.IPTC_DAY, shapes.IPTC_DAY])
+                    # ExifTool adds the record version; the time keeps its bytes.
+                    self.assertEqual(raw_value(img, "IPTC").replace(shapes.dataset(0, "\0\x04"), b""),
+                                     block.replace(b"20190508", f"202303{day}".encode()))
+                    self.assertIn("No changes needed", self.apply(img.parent, f"date=2023-03-{day}\n"))
+                self.assertEqual(self.restore(img.parent).returncode, 0)
+                self.assert_same_file(before, img, "restore")
+                self.assertEqual(raw_value(img, "IPTC"), block)
+
+    @unittest.skipUnless(HAS_TIFFFILE, "tifffile not installed")
+    def test_silverfasts_own_block(self) -> None:  # F19: one date, padded with NULs
+        block = shapes.dataset(55, "20190508") + b"\0" * 3
+        img = self.roll("a.tif", iptc=block, pages=3)
+        before = self.dump(img)
+        for ini in ("date=2023-03-01\nfilm=Kodak Gold 200\n", "date=2023-03-08\nfilm=\u696d\u52d9\u7528400\n"):
+            self.apply(img.parent, ini)
+            self.assertIn("No changes needed", self.apply(img.parent, ini))
+        self.assertEqual(self.tags(img, DTO, CREATE, shapes.IPTC_DATE, "IPTC:Keywords"),
+                         [shapes.V2, shapes.IPTC_DAY, "2023:03:08", "\u696d\u52d9\u7528400"])
+        self.assertEqual(self.restore(img.parent).returncode, 0)
+        self.assert_same_file(before, img, "restore")
         self.assertEqual(raw_value(img, "IPTC"), block)
 
+    def test_when_the_day_of_the_scan_moves(self) -> None:
+        day, moved = {shapes.IPTC_DATE: "2019:05:08"}, shapes.IPTC_DAY
+        set_day = {"-IPTC:DateCreated": "2023:03:01"}
+        to = {**set_day, "-EXIF:CreateDate": moved, "-XMP-exif:DateTimeDigitized": moved}
+        date = {"-EXIF:DateTimeOriginal": shapes.V}
+        for snapshot, metadata, own, expected in (
+            ({}, {}, {}, {**date, **to}),
+            ({CREATE: shapes.NORITSU_BLANK}, {}, {}, {**date, **to}),
+            ({DTO: shapes.V}, {}, {DTO: None}, to),  # a file of 1.1.0-dev2
+            ({CREATE: SCANNED}, {}, {}, {**date, **set_day}),
+            ({XMP_DTD: SCANNED}, {}, {}, {**date, **set_day}),
+            ({}, {}, {shapes.IPTC_DATE: "2019:05:08"}, {**date, **set_day}),
+            ({}, {"scan_date": "2024-03-10"}, {}, {**date, **set_day, "-EXIF:CreateDate": shapes.SCAN_INI,
+                                                   "-XMP-exif:DateTimeDigitized": shapes.SCAN_INI}),
+            ({DTO: OLD}, {}, {}, {**date, **set_day, "-EXIF:CreateDate": OLD, "-XMP-exif:DateTimeDigitized": OLD}),
+        ):
+            self.assertEqual(self.commands({**day, **snapshot}, {"date": "2023-03-01", **metadata}, own), expected)
+        self.assertEqual(self.commands(dict(day), {}), {})
+        for odd in ("0000:00:00", ""):
+            self.assertEqual(self.commands({shapes.IPTC_DATE: odd}, {"date": "2023-03-01"}), {**date, **set_day})
+
+    def test_a_day_corrected_by_another_program_is_kept(self) -> None:
+        img = self.roll(iptc=shapes.dataset(55, "20190508"))
+        self.apply(img.parent, "date=2023-03-01\n")
+        fmi.run_exiftool_with_args_file(["-overwrite_original", "-IPTC:DateCreated=2022:12:24", str(img)])
+        for day in ("01", "08"):
+            self.assertIn("IPTC:DateCreated ('2022:12:24') was set by another program",
+                          self.apply(img.parent, f"date=2023-03-{day}\n"))
+            self.assertEqual(self.tags(img, DTO, shapes.IPTC_DATE), [f"2023:03:{day} 00:00:00", "2022:12:24"])
+
+    def test_a_day_that_cannot_be_put_back_refuses_the_file(self) -> None:
+        img = self.roll(iptc=shapes.dataset(55, "May 2019"))
+        raw = img.read_bytes()
+        self.assertIn("could not write it back exactly", self.apply(img.parent, "date=2023-03-01\n", rc=1))
+        self.assertEqual(img.read_bytes(), raw)
+
+
+class TestCompanions(DatesCase):
     def test_companions_of_a_date_that_needs_no_write(self) -> None:
         """A file written by 1.1.0-dev1: the date is right, its companions are not."""
         img = self.roll(exif=exif_dates(shapes.V, None, "65", "+09:00"),
@@ -450,7 +515,11 @@ class TestBackupVersion(DatesCase):  # S7
         self.assertEqual(fmi.backup_and_apply(img, [("-EXIF:ISO", "", "200", "iso")], self.backups), fmi.APPLIED)
         self.as_dev1(img)
         record = self.record(img)
-        self.apply(img.parent, "film=\u696d\u52d9\u7528400\n", rc=1)
+        with mock.patch.object(fmi, "read_back_problem", lambda *args: "of this test"):
+            with self.assertLogs("film_metadata_injector", "ERROR") as logs:
+                result = fmi.backup_and_apply(img, [("-EXIF:ISO", "", "400", "iso")], self.backups)
+        self.assertEqual(result, fmi.FAILED)
+        self.assertIn("of this test", logs.output[0])
         self.assertEqual(self.record(img), record)
 
     def test_a_newer_format_is_refused(self) -> None:

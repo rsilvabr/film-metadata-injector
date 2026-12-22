@@ -124,6 +124,7 @@ MANAGED_TAGS: Dict[str, str] = {
     "EXIF:OffsetTimeDigitized": "-EXIF:OffsetTimeDigitized=",
     "EXIF:UserComment": "-EXIF:UserComment=",
     "IPTC:CodedCharacterSet": "-IPTC:CodedCharacterSet=",
+    "IPTC:DateCreated": "-IPTC:DateCreated=",
     "IPTC:Keywords": "-IPTC:Keywords=",
     "Photoshop:IPTCDigest": "-Photoshop:IPTCDigest=",
     "XMP:Subject": "-XMP-dc:Subject=",
@@ -148,6 +149,7 @@ SNAPSHOT_READ_ARGS: List[str] = [
     "-EXIF:OffsetTimeDigitized",
     "-EXIF:UserComment",
     "-IPTC:CodedCharacterSet",
+    "-IPTC:DateCreated",
     "-IPTC:Keywords",
     "-XMP-dc:Subject",
     "-XMP-exif:DateTimeDigitized",
@@ -718,6 +720,7 @@ _SUBSEC_O, _OFFSET_O = "ExifIFD:SubSecTimeOriginal", "ExifIFD:OffsetTimeOriginal
 _SUBSEC_D, _OFFSET_D = "ExifIFD:SubSecTimeDigitized", "ExifIFD:OffsetTimeDigitized"
 _XMP_DTD = "XMP-exif:DateTimeDigitized"
 _XMP_DATE_COPIES = ("XMP-exif:DateTimeOriginal", "XMP-photoshop:DateCreated")
+_IPTC_DATE = "IPTC:DateCreated"  # a day; its time is another tag, never written (ExifTool adds a time zone to it)
 _EXIF_DATE_NAMES = {t.partition(":")[2] for t in (_DTO, _CREATE, _SUBSEC_O, _OFFSET_O, _SUBSEC_D, _OFFSET_D)}
 
 
@@ -759,7 +762,10 @@ def date_commands(
     Whenever DateTimeOriginal then holds the tool's date, what would
     contradict it goes too: its fraction of a second and time zone are
     deleted (moved, if the date is moved), and the XMP copies of the date are
-    set to it where the file has them. In the same way a new CreateDate does
+    set to it where the file has them, and so is the day in IPTC:DateCreated.
+    A real day there that this tool did not write (SilverFast's day of the
+    scan) moves to CreateDate as well, if that has no date yet and nothing
+    else moves there. In the same way a new CreateDate does
     not keep the fraction and the time zone of the old one. Those that
     another program changed after a run (edited: see edited_companions) are
     left, with a warning. A blank fraction or time zone says nothing and is
@@ -802,6 +808,28 @@ def date_commands(
     present = snapshot.get(_DTO)
     result: Optional[str] = None  # the tool's date, if DateTimeOriginal holds it after this run
     moved: Optional[Tuple[str, str]] = None  # the date to move to CreateDate
+    moved_from = _DTO
+
+    def replaced(value: Any, tag: str) -> Optional[Tuple[str, str]]:
+        """
+        A real date in tag that the roll's date replaces: what moves to
+        CreateDate, or None if the file already has a date of the scan (in
+        CreateDate, else in its XMP copy) or gets one from the metadata file.
+        """
+        old = _old_date(value)
+        holder = _XMP_DTD if is_blank_date(snapshot.get(_CREATE)) and not cleanup_xmp_dtd else _CREATE
+        scanned = snapshot.get(holder)
+        if old is None or scan_date:
+            return None
+        if is_blank_date(scanned) or (holder == _XMP_DTD and _says_date(scanned, old[0])):
+            return old
+        if not (_says_date(value, scanned) or _says_date(scanned, old[0])):
+            logger.info(
+                f"{name}: {tag.replace('ExifIFD:', '')} ({value}) is replaced; {holder.replace('ExifIFD:', '')} "
+                f"already holds {scanned} and is kept, so the old date is only in the backup."
+            )
+        return None
+
     if date_raw:
         wanted = frame_datetime(date_raw, index)
         if present == wanted or is_blank_date(present):
@@ -815,21 +843,14 @@ def date_commands(
                 f"{wanted} is not written."
             )
         else:
-            old = _old_date(present)
-            if old is None:
+            if _old_date(present) is None:
                 raise DateRefused(f"its DateTimeOriginal is neither a date nor blank ({present!r})")
             result = wanted
-            # The date of the scan the file already has: CreateDate, else its XMP copy.
-            holder = _XMP_DTD if is_blank_date(snapshot.get(_CREATE)) and not cleanup_xmp_dtd else _CREATE
-            scanned = snapshot.get(holder)
-            same = _says_date(scanned, old[0])
-            if not scan_date and (is_blank_date(scanned) or (same and holder == _XMP_DTD)):
-                moved = old
-            elif not scan_date and not same:
-                logger.info(
-                    f"{name}: DateTimeOriginal ({present}) is replaced; {holder.replace('ExifIFD:', '')} already "
-                    f"holds {scanned} and is kept, so the old date is only in the backup."
-                )
+            moved = replaced(present, _DTO)
+        day = snapshot.get(_IPTC_DATE)
+        if (result is not None and moved is None and _IPTC_DATE not in own and _IPTC_DATE not in edited
+                and day != result[:10]):
+            moved, moved_from = replaced(day, _IPTC_DATE), _IPTC_DATE
         put(_DTO, result if result is not None else present, "date")
         if result is not None:
             drop(_SUBSEC_O, "date (fraction of the old date)")
@@ -851,12 +872,12 @@ def date_commands(
             drop(_SUBSEC_D, "scan_date (fraction of the old one)")
             drop(_OFFSET_D, "scan_date (time zone of the old one)")
     elif moved:
-        put(_CREATE, moved[0], "scan_date (moved from DateTimeOriginal)")
-        if filled(_SUBSEC_O):
-            put(_SUBSEC_D, filled(_SUBSEC_O), "scan_date (its fraction)")
+        put(_CREATE, moved[0], f"scan_date (moved from {moved_from.replace('ExifIFD:', '')})")
+        subsec, offset = (filled(_SUBSEC_O), filled(_OFFSET_O)) if moved_from == _DTO else ("", "")
+        if subsec:
+            put(_SUBSEC_D, subsec, "scan_date (its fraction)")
         else:
             drop(_SUBSEC_D, "scan_date (fraction of the old one)")
-        offset = filled(_OFFSET_O)
         if offset:
             if not re.match(r"^[+-]\d{2}:\d{2}$", offset):
                 raise DateRefused(f"its OffsetTimeOriginal is not a time zone ({offset!r})")
@@ -874,6 +895,8 @@ def date_commands(
         for tag in _XMP_DATE_COPIES:
             if tag in snapshot:
                 put(tag, result, "date (XMP copy)")
+        if _IPTC_DATE in snapshot:
+            put(_IPTC_DATE, result[:10], "date (IPTC copy)")
     if kept:
         logger.warning(
             f"{name}: {', '.join(f'{t} ({snapshot[t]!r})' for t in kept)} was set by another program after "
@@ -1944,6 +1967,7 @@ _COMMAND_TARGETS: Dict[str, str] = {
     "-XMP-photoshop:DateCreated": "XMP-photoshop:DateCreated",
     _IPTC_MARK: IPTC_MARK_TAG,
     _NEW_DIGEST[0]: DIGEST_TAG,
+    "-IPTC:DateCreated": _IPTC_DATE,
     "-IPTC:Keywords=": "IPTC:Keywords",
     "-IPTC:Keywords+=": "IPTC:Keywords",
     "-IPTC:Keywords-=": "IPTC:Keywords",
@@ -2019,6 +2043,7 @@ _XMP_DATE_FORM = re.compile(
 _WRITABLE_FORMS = {
     **{tag: _XMP_DATE_FORM for tag in (_XMP_DTD, *_XMP_DATE_COPIES)},
     **{tag: re.compile(r"^\d+$") for tag in (_SUBSEC_O, _SUBSEC_D)},
+    _IPTC_DATE: re.compile(r"^\d{4}:\d{2}:\d{2}$"),
     DIGEST_TAG: re.compile(r"^[0-9a-f]{32}$"),
 }
 
@@ -2728,7 +2753,7 @@ def tool_added_items(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any],
 
 # The tags that say something about a date, and the date they belong to.
 _DATE_COMPANIONS = {
-    _SUBSEC_O: _DTO, _OFFSET_O: _DTO, **{tag: _DTO for tag in _XMP_DATE_COPIES},
+    _SUBSEC_O: _DTO, _OFFSET_O: _DTO, **{tag: _DTO for tag in _XMP_DATE_COPIES}, _IPTC_DATE: _DTO,
     _SUBSEC_D: _CREATE, _OFFSET_D: _CREATE,
 }
 

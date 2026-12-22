@@ -35,6 +35,8 @@ SUB_D, OFF_D = "ExifIFD:SubSecTimeDigitized", "ExifIFD:OffsetTimeDigitized"
 XMP_DTD, XMP_DTO, XMP_CREATED = (
     "XMP-exif:DateTimeDigitized", "XMP-exif:DateTimeOriginal", "XMP-photoshop:DateCreated")
 
+IPTC_DATE, IPTC_DAY = "IPTC:DateCreated", "2019:05:08 00:00:00"
+
 FRONTIER_BLANK = "    :  :     :  :  "
 NORITSU_BLANK = " " * 19
 
@@ -163,11 +165,12 @@ class Row(NamedTuple):
     containers: Tuple[str, ...] = tuple(CONTAINERS)
 
 
-def _follows(**fixed: Optional[str]) -> Dict[str, Dict[str, Optional[str]]]:
-    """DateTimeOriginal follows the metadata file; the other tags named stay as given."""
+def _follows(iptc: bool = False, **fixed: Optional[str]) -> Dict[str, Dict[str, Optional[str]]]:
+    """DateTimeOriginal (and IPTC:DateCreated) follows the metadata file; the other tags named stay as given."""
     tags = {{"create": CREATE, "dtd": XMP_DTD, "sub": SUB_O, "off": OFF_O, "sub_d": SUB_D,
              "off_d": OFF_D}[k]: v for k, v in fixed.items()}
-    return {"after": {DTO: V, **tags}, "after_edit": {DTO: V2, **tags}}
+    return {step: {DTO: date, **({IPTC_DATE: date[:10]} if iptc else {}), **tags}
+            for step, date in (("after", V), ("after_edit", V2))}
 
 
 ROWS: Dict[str, Row] = {
@@ -223,10 +226,17 @@ ROWS: Dict[str, Row] = {
     "D10_one_xmp_copy": Row(
         {"exif": exif_dates(OLD, SCANNED), "xmp": xmp_dates(photoshop_DateCreated="2019-08-15T15:02")},
         after={DTO: V, XMP_DTO: None, XMP_CREATED: V}, after_edit={DTO: V2, XMP_DTO: None, XMP_CREATED: V2}),
-    "D11_iptc_date": Row({"exif": exif_dates(), "iptc": dataset(55, "20190508")},
-                         **_follows(create=None), ),
-    "D11_iptc_date_and_time": Row({"exif": exif_dates(), "iptc": dataset(55, "20190508") + dataset(60, "150212")},
-                                  **_follows(create=None)),
+    "D11_iptc_date": Row({"exif": exif_dates(), "iptc": dataset(55, "20190508") + b"\0" * 3},
+                         **_follows(create=IPTC_DAY, dtd=IPTC_DAY, iptc=True)),
+    "D11_iptc_date_and_time": Row({"exif": exif_dates(FRONTIER_BLANK, SCANNED, "65"),
+                                   "iptc": dataset(55, "20190508") + dataset(60, "150212")},
+                                  **_follows(create=SCANNED, dtd=None, sub=None, sub_d=None, iptc=True),
+                                  says="the old date is only in the backup"),
+    "D11_iptc_date_and_real_date": Row({"exif": exif_dates(OLD), "iptc": dataset(55, "20190508")},
+                                       **_follows(create=OLD, dtd=OLD, iptc=True)),
+    "D11_iptc_date_with_scan_date": Row({"exif": exif_dates(), "iptc": dataset(55, "20190508")},
+                                        **_follows(create=SCAN_INI, dtd=SCAN_INI, iptc=True),
+                                        ini=INI + "scan_date=2024-03-10\n", edited=EDITED + "scan_date=2024-03-10\n"),
     "D12_no_date": Row({"exif": exif_dates(OLD, SCANNED, "65", "+09:00"),
                         "xmp": xmp_dates(exif_DateTimeOriginal="2019-08-15T15:02:12")},
                        after={DTO: OLD, CREATE: SCANNED, SUB_O: "65", OFF_O: "+09:00", XMP_DTO: OLD},

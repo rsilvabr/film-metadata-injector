@@ -13,6 +13,7 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_restore_backup import RestoreTestCase  # noqa: E402
@@ -68,20 +69,22 @@ class TestTransport(RestoreTestCase):
         self.assertEqual(fmi.exiftool_warnings("anything else"), ([], ["anything else"]))
 
     def test_film_name_the_iptc_block_cannot_hold_leaves_the_image_alone(self) -> None:
-        """B4 / m2: ExifTool wrote "?" for it, warned, and the run said "Applied"."""
-        folder = self.tmp / "roll"
-        img = self.make_image(folder / "r.jpg")
-        (folder / "film-metadata.ini").write_text("film=\u696d\u52d9\u7528400\niso=400\n", encoding="utf-8")
+        """B4 / m2: ExifTool wrote "?" for it, warned, and the run said "Applied".
+        The script now asks for UTF-8 or refuses the file before the write; here
+        that rule is switched off, to see that the warning still stops it."""
+        img = self.make_image(self.tmp / "roll" / "r.jpg")
+        commands = [("-IPTC:Keywords+=", "", "\u696d\u52d9\u7528400", "film (Keywords)")]
         before = img.read_bytes()
-        result = self.inject(folder)
-        output = result.stdout + result.stderr
-        self.assertEqual(result.returncode, 1, output)
-        self.assertIn("could not be encoded in Latin", output)
-        self.assertIn("was not changed", output)
-        self.assertNotIn("Applied:", output)
-        self.assertEqual(img.read_bytes(), before)
-        self.assertFalse(fmi.backup_path_for(img, self.backups).exists(), "nothing changed, nothing recorded")
-        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["film-metadata.ini", "r.jpg"])
+        for rule, said in ((fmi.iptc_text_problem, "not marked as UTF-8"),
+                           (lambda state, commands: None, "could not be encoded in Latin")):
+            with mock.patch.object(fmi, "iptc_text_problem", rule):
+                with self.assertLogs("film_metadata_injector", "ERROR") as logs:
+                    self.assertEqual(fmi.backup_and_apply(img, commands, self.backups), fmi.FAILED)
+            self.assertIn(said, "\n".join(logs.output))
+            self.assertIn("was not changed", logs.output[0])
+            self.assertEqual(img.read_bytes(), before)
+            self.assertFalse(fmi.backup_path_for(img, self.backups).exists(), "nothing changed, nothing recorded")
+            self.assertEqual([p.name for p in img.parent.iterdir()], ["r.jpg"])
 
     def write_with_stderr(self, img: Path, line: str) -> str:
         real = fmi.run_exiftool_with_args_file

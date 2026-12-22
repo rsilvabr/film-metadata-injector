@@ -34,7 +34,9 @@ MANAGED = {
     "IFD0:Make", "IFD0:Model", "ExifIFD:ISO", "ExifIFD:LensModel", "ExifIFD:UserComment", "IPTC:Keywords",
     "XMP-dc:Subject", shapes.DTO, shapes.CREATE, shapes.SUB_O, shapes.OFF_O, shapes.SUB_D, shapes.OFF_D,
     shapes.XMP_DTD, shapes.XMP_DTO, shapes.XMP_CREATED, *fmi.SIDE_EFFECT_TAGS,
+    "IPTC:CodedCharacterSet", shapes.IPTC_DATE, "Photoshop:IPTCDigest",
 }
+MANAGED |= {t.replace("IPTC:", "IPTC2:") for t in MANAGED}  # a TIFF's copy of its IPTC block
 CREATED_WITH_A_BLOCK = {
     "ExifIFD:ExifVersion", "ExifIFD:ComponentsConfiguration", "ExifIFD:ColorSpace", "IFD0:YCbCrPositioning",
     "IFD0:XResolution", "IFD0:YResolution", "IFD0:ResolutionUnit",
