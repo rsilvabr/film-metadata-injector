@@ -2255,7 +2255,7 @@ def maker_note_problem(img_path: Path, side_file: Path, camera: bool, timeout: i
     if not differ:
         return None
     return (f"the camera's maker notes do not read the same in it ({len(differ)} tags: {', '.join(differ[:3])}...): "
-            "ExifTool reads them by the Make, which the metadata file changes")
+            "ExifTool reads them by the Make and the Model, which the metadata file changes")
 
 
 def side_file_image_problem(

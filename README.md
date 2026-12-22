@@ -137,7 +137,7 @@ If `date` is missing, or `date_precision` is `unknown`, none of these tags is to
 
 - **SilverFast** writes a small maker note of its own into its TIFFs. ExifTool refuses to write such a file when `camera_make` is Canon, Nikon, Minolta or another make whose own notes it would expect there. The script then writes everything else first, and the `Make` alone in a second step with ExifTool's `-m`, checks that this step changed nothing else and that the note's bytes are the same. With such a `Make` in the file, other programs that use ExifTool may refuse to write it, until `--restore` puts the scanner's `Make` back.
 - **The Frontier's** maker note (frame and order number) is kept, but programs no longer show it once `Make` is the camera's. It shows again after a restore.
-- **A camera's** maker notes (`--include-camera-files`) must read the same after the write. If they do not, because of the new `Make`, the file is refused.
+- **A camera's** maker notes (`--include-camera-files`) must read the same after the write. If they do not, because of the new `Make` or `Model`, the file is refused.
 
 ### Comprehensive UserComment Format
 
