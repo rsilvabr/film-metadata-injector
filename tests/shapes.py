@@ -14,7 +14,7 @@ import hashlib
 import struct
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_restore_backup import (  # noqa: E402
@@ -57,6 +57,11 @@ def exif_dates(original: Optional[str] = None, created: Optional[str] = None, su
 
 
 CAMERA = [(0x829A, 5, struct.pack("<II", 1, 50)), (0x829D, 5, struct.pack("<II", 18, 10))]
+
+
+# SilverFast's own maker note: 130 bytes that are not an IFD. ExifTool refuses to write a TIFF that has it when the Make
+# is one whose maker notes are an IFD (Canon, Nikon, Minolta...).
+SILVERFAST_NOTE = (0x927C, 7, b"LSI1\0\x0f\xc0\x02\0\x01\0\0\0\x08\xc0\x09\0\x01" + bytes(range(112)))
 
 
 def exif_app1(ifd0: List[Entry], exif: List[Entry]) -> bytes:
@@ -108,7 +113,7 @@ CURRENT = b"current"
 
 
 def build(path: Path, exif: Optional[List[Entry]] = None, xmp: Optional[bytes] = None,
-          iptc: Optional[bytes] = None, make: bool = True, pages: int = 1, digest: Optional[bytes] = None,
+          iptc: Optional[bytes] = None, make: Union[bool, str] = True, pages: int = 1, digest: Optional[bytes] = None,
           copy: bool = False) -> Path:
     """
     One small image, a JPEG or a TIFF by its extension, with these blocks
@@ -123,7 +128,7 @@ def build(path: Path, exif: Optional[List[Entry]] = None, xmp: Optional[bytes] =
     if iptc is not None and (copy or path.suffix.lower() in (".jpg", ".jpeg")):
         resources.insert(0, (0x0404, iptc))
     path.parent.mkdir(parents=True, exist_ok=True)
-    ifd0 = [MAKE_EPSON] if make else []
+    ifd0 = [text_entry(0x010F, make)] if isinstance(make, str) else [MAKE_EPSON] if make else []
     if path.suffix.lower() in (".jpg", ".jpeg"):
         segments = []
         if exif is not None:
@@ -237,6 +242,14 @@ ROWS: Dict[str, Row] = {
     "D11_iptc_date_with_scan_date": Row({"exif": exif_dates(), "iptc": dataset(55, "20190508")},
                                         **_follows(create=SCAN_INI, dtd=SCAN_INI, iptc=True),
                                         ini=INI + "scan_date=2024-03-10\n", edited=EDITED + "scan_date=2024-03-10\n"),
+    # --- SilverFast's maker note with a camera whose own notes ExifTool would look for
+    "MN_silverfast_note_canon": Row({"exif": sorted([*exif_dates(OLD, SCANNED), SILVERFAST_NOTE])},
+                                    **_follows(create=SCANNED), ini=INI.replace("Olympus", "Canon"),
+                                    edited=EDITED.replace("Olympus", "Canon")),
+    "MN_silverfast_note_nikon": Row({"exif": [SILVERFAST_NOTE], "make": False, "iptc": iptc_block("four"),
+                                     "digest": CURRENT},
+                                    **_follows(), ini=INI.replace("Olympus", "Nikon"),
+                                    edited=EDITED.replace("Olympus", "Minolta")),
     "D12_no_date": Row({"exif": exif_dates(OLD, SCANNED, "65", "+09:00"),
                         "xmp": xmp_dates(exif_DateTimeOriginal="2019-08-15T15:02:12")},
                        after={DTO: OLD, CREATE: SCANNED, SUB_O: "65", OFF_O: "+09:00", XMP_DTO: OLD},

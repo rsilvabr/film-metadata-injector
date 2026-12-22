@@ -17,6 +17,7 @@ import base64
 import contextlib
 import datetime
 import hashlib
+import io
 import json
 import logging
 import os
@@ -1368,10 +1369,11 @@ def _tiff_layout(f: Any, head: bytes, iptc: List[bytes]) -> List[Tuple[str, str]
     return blocks
 
 
-def _jpeg_layout(f: Any, iptc: List[bytes]) -> List[Tuple[str, str]]:
+def _jpeg_layout(f: Any, iptc: List[bytes], exif: Optional[List[bytes]] = None) -> List[Tuple[str, str]]:
     """
     (where, block) of every metadata block of a JPEG, up to the image data.
-    The bytes of every IPTC block are added to iptc.
+    The bytes of every IPTC block are added to iptc, those of every EXIF
+    segment (from its TIFF header on) to exif.
     """
     blocks: List[Tuple[str, str]] = []
     photoshop = b""
@@ -1401,6 +1403,8 @@ def _jpeg_layout(f: Any, iptc: List[bytes]) -> List[Tuple[str, str]]:
             raise LayoutError("JPEG segment past the end of the file")
         if m == 0xE1 and data.startswith(b"Exif\x00"):
             blocks.append(("APP1", "EXIF"))
+            if exif is not None:
+                exif.append(data[6:])
         elif m == 0xE1 and data.startswith(_XMP_SIGNATURE):
             blocks.append(("APP1", "XMP"))
         elif m == 0xE1 and data.startswith(_XMP_EXT_SIGNATURE):
@@ -1455,6 +1459,69 @@ def metadata_layout(path: Path, iptc: Optional[List[bytes]] = None) -> Tuple[str
             except struct.error as exc:
                 raise LayoutError(str(exc))
         return "", []
+
+
+# Where an IFD points to another one, or to data: these change whenever the
+# file is laid out again.
+_SUB_IFDS = {34665: "Exif", 34853: "GPS", 40965: "Interop", _TIFF_SUBIFDS: "SubIFD"}
+_OFFSET_TAGS = {*_SUB_IFDS, 273, 288, 324, 513}  # StripOffsets, FreeOffsets, TileOffsets, a thumbnail's
+
+
+def tiff_entries(f: Any) -> Dict[Tuple[str, int], Tuple[int, int, bytes]]:
+    """
+    Every tag of every IFD of a TIFF (or of a JPEG's EXIF segment), read from
+    its own structure: (IFD, tag number) -> (type, count, the bytes of its
+    value). Raises LayoutError or struct.error if it cannot be read.
+    """
+    f.seek(0)
+    head = f.read(8)
+    if head[:4] not in (b"II*\0", b"MM\0*"):
+        raise LayoutError("not a TIFF")
+    e = "<" if head[:2] == b"II" else ">"
+    out: Dict[Tuple[str, int], Tuple[int, int, bytes]] = {}
+    seen: set = set()
+
+    def read_ifd(offset: int, where: str) -> int:
+        if offset in seen:
+            raise LayoutError("IFD loop")
+        seen.add(offset)
+        f.seek(offset)
+        n = struct.unpack(e + "H", f.read(2))[0]
+        table, after = f.read(12 * n), f.read(4)
+        for i in range(n):
+            tag, typ, count = struct.unpack(e + "HHI", table[12 * i:12 * i + 8])
+            field, size = table[12 * i + 8:12 * i + 12], _TIFF_TYPE_SIZES.get(typ, 1) * count
+            if size > 64 * 1024 * 1024:
+                raise LayoutError("implausible tag size")
+            if size > 4:
+                f.seek(struct.unpack(e + "I", field)[0])
+            value = f.read(size) if size > 4 else field[:size]
+            out[(where, tag)] = (typ, count, value)
+            if tag in _SUB_IFDS and typ in (4, 13):
+                for k, sub in enumerate(struct.unpack(f"{e}{count}I", value)):
+                    read_ifd(sub, f"{where}.{_SUB_IFDS[tag]}{k if tag == _TIFF_SUBIFDS else ''}")
+        return struct.unpack(e + "I", after)[0]
+
+    offset, page = struct.unpack(e + "I", head[4:])[0], 0
+    while offset:
+        offset, page = read_ifd(offset, f"IFD{page}"), page + 1
+    return out
+
+
+def maker_note(path: Path) -> Optional[bytes]:
+    """The bytes of a file's maker note, None if it has none (or its EXIF cannot be read)."""
+    try:
+        with open(path, "rb") as f:
+            source: Any = f
+            if f.read(2) == b"\xff\xd8":
+                exif: List[bytes] = []
+                _jpeg_layout(f, [], exif)
+                if not exif:
+                    return None
+                source = io.BytesIO(exif[0])
+            return tiff_entries(source).get(("IFD0.Exif", 0x927C), (0, 0, None))[2]
+    except (LayoutError, struct.error, OSError):
+        return None
 
 
 # What ExifTool adds to a file that lacks it, when the injection writes:
@@ -2118,6 +2185,42 @@ def read_back_problem(intended: Dict[str, Any], after: Dict[str, Any], warned: b
     return None
 
 
+def _decoded_notes(path: Path, timeout: int) -> Dict[str, Any]:
+    """The maker notes (and the PrintIM block) of a file as ExifTool reads them, without its pointers."""
+    result = run_exiftool_with_args_file(
+        ["-j", "-a", "-G1:4", "-n", "-b", "-u", "-MakerNotes:all", "-PrintIM:all", _abs(path)], timeout=timeout)
+    return {key: value for key, value in json.loads(result.stdout)[0].items()
+            if key != "SourceFile" and not re.search(r"(Offset|Offsets|Start|Pointer)$", key)}
+
+
+def maker_note_problem(img_path: Path, side_file: Path, camera: bool, timeout: int) -> Optional[str]:
+    """
+    Why the maker note of a side file is not the image's (None if it is).
+    ExifTool chooses by the Make how to read a maker note and how to move the
+    pointers in it, and the run may change the Make. The same bytes are right
+    for a scanner's note (SilverFast's, the Frontier's: some programs no
+    longer decode it, and do again after a restore). A camera's note, or one
+    whose bytes changed, must read the same as before.
+    """
+    note = maker_note(img_path)
+    if note is None and not camera:
+        return None
+    same = maker_note(side_file) == note
+    if note is not None and note.startswith(SILVERFAST_NOTE):
+        return None if same else "SilverFast's maker note is not the same in it"
+    if same and not camera:
+        return None
+    try:
+        old, new = _decoded_notes(img_path, timeout), _decoded_notes(side_file, timeout)
+    except (subprocess.SubprocessError, ValueError, OSError) as exc:
+        return f"its maker notes cannot be compared ({exc})"
+    differ = sorted(key for key in set(old) | set(new) if old.get(key) != new.get(key))
+    if not differ:
+        return None
+    return (f"the camera's maker notes do not read the same in it ({len(differ)} tags: {', '.join(differ[:3])}...): "
+            "ExifTool reads them by the Make, which the metadata file changes")
+
+
 def side_file_image_problem(
     side_file: Path, image_hash: str, side_hash: str, pixel_hash: str = ""
 ) -> Optional[str]:
@@ -2406,12 +2509,13 @@ def _backup_and_apply_locked(
                      f"cannot be read ({exc}).")
         return FAILED
     iptc: List[bytes] = []
-    before = read_tag_snapshot(img_path, timeout, with_hash=True, extra=(CURRENT_DIGEST_TAG,), iptc=iptc)
+    before = read_tag_snapshot(img_path, timeout, with_hash=True, extra=(CURRENT_DIGEST_TAG, *CAMERA_TAGS), iptc=iptc)
     if before is None:
         logger.error(f"'{img_path.name}' was not changed: its tags could not be read for the backup.")
         return FAILED
     image_hash = before.pop(IMAGE_HASH_KEY, "")
     digest_now = before.pop("@" + CURRENT_DIGEST_TAG, None)
+    camera = [tag for tag in CAMERA_TAGS if before.pop("@" + tag, None) is not None]
     refresh = any((field, value) == _NEW_DIGEST for field, _, value, _ in commands)
     if (analysed is not None and before != analysed) or (refresh and not digest_is_current(before, digest_now)):
         logger.error(
@@ -2492,7 +2596,8 @@ def _backup_and_apply_locked(
     if not commands:
         _drop_entry(record, entry, bpath, old_version)
         return UNCHANGED
-    result = apply_exif_commands(img_path, commands, timeout, out_path=tmp, new_digest=refresh)
+    result = apply_exif_commands(img_path, commands, timeout, out_path=tmp, new_digest=refresh,
+                                 make=intended.get("IFD0:Make", before.get("IFD0:Make")))
     ok = bool(result)
     minor, warnings = exiftool_warnings(getattr(result, "stderr", None) or "")
     for line in minor:
@@ -2524,7 +2629,8 @@ def _backup_and_apply_locked(
                 if refresh and digest_is_current(after, digest_now):
                     intended[DIGEST_TAG] = after[DIGEST_TAG]
                 problem = (side_file_image_problem(tmp, image_hash, after.pop(IMAGE_HASH_KEY, ""), pixel_hash)
-                           or read_back_problem(intended, after, bool(warnings)))
+                           or read_back_problem(intended, after, bool(warnings))
+                           or maker_note_problem(img_path, tmp, bool(camera), timeout))
     if problem:
         logger.error(
             f"'{img_path}' was not changed: ExifTool's new version was thrown away because "
@@ -2889,7 +2995,7 @@ def _restore_args(
     backslash before every $ and @ there. A value with a line break or a NUL,
     and a binary value, go through a value file (`-TAG#<=file`, its bytes).
     """
-    args = ["-P"] + (["-o", exiftool_out_name(out_path)] if out_path is not None else ["-overwrite_original"])
+    args = ["-q", "-P"] + (["-o", exiftool_out_name(out_path)] if out_path is not None else ["-overwrite_original"])
 
     def add(tag: str, item: Any, raw: bool) -> None:
         if isinstance(item, dict):
@@ -3170,7 +3276,8 @@ def _restore_image_locked(
         args = _restore_args(img_path, targets, current, value_file, out_path=tmp)
         if any(not _is_further_iptc(t) for t in targets):  # else nothing ExifTool can write
             mtime_ns = img_path.stat().st_mtime_ns
-            run_exiftool_with_args_file(args, timeout=timeout)
+            make = targets["IFD0:Make"][0] if "IFD0:Make" in targets else current.get("IFD0:Make")
+            write_side_file(args, img_path, tmp, make, timeout)
             wrote = True
     except subprocess.CalledProcessError as exc:
         detail = ((exc.stderr or "") + (exc.stdout or "")).strip() or str(exc)
@@ -3181,7 +3288,7 @@ def _restore_image_locked(
         logger.error(f"Timeout restoring '{img_path}'")
         _remove_quietly(tmp)
         return "failed"
-    except OSError as exc:
+    except (OSError, SideFileError) as exc:
         logger.error(f"Restore failed for '{img_path}': {exc}")
         _remove_quietly(tmp)
         return "failed"
@@ -3213,6 +3320,9 @@ def _restore_image_locked(
                     pixel_cache.append("")
             image_pixels = pixel_cache[0]
         problem = side_file_image_problem(tmp, current_hash, side_hash, image_pixels)
+        note = maker_note(img_path) or b""
+        if not problem and note.startswith(SILVERFAST_NOTE) and maker_note(tmp) != note:
+            problem = "SilverFast's maker note is not the same in it"
         if problem:
             _remove_quietly(tmp)
             logger.error(f"'{img_path}' was not restored: its restored version was thrown away because "
@@ -3393,6 +3503,83 @@ def keep_mtime(image_path: Path, mtime_ns: int) -> None:
         logger.warning(f"Could not keep the modified date of '{image_path}': {exc}")
 
 
+# SilverFast writes its own maker note (130 bytes, not an IFD) into its
+# TIFFs. With a Make whose maker notes are an IFD (Canon, Nikon, Minolta...)
+# ExifTool tries to read it as one and refuses the whole file with this
+# error; it passes only with -m, which hides every minor warning too.
+SILVERFAST_NOTE = b"LSI1\0"
+_NOTE_ERROR = "Error: [minor] Maker notes could not be parsed"
+_NOTE_WARNING = "Warning: Maker notes could not be parsed"  # the same with -m
+_NEUTRAL_MAKE = "SilverFast"
+
+
+class SideFileError(Exception):
+    """A step of writing a side file did not do what it should; the side file must be thrown away."""
+
+
+def write_side_file(
+    args: List[str], img_path: Path, tmp: Path, make: Any, timeout: int, new_digest: bool = False
+) -> subprocess.CompletedProcess:
+    """
+    Run ExifTool with args (the last one is the image), which writes the
+    image's new version to the side file tmp. Returns ExifTool's result, with
+    the stderr of every step but the one below. new_digest: make the
+    IPTCDigest current (refresh_digest). make: the Make the new version has
+    (None: none).
+
+    A file with SilverFast's maker note that ExifTool refuses only because of
+    that note (_NOTE_ERROR) is written in two steps: everything with a
+    neutral Make, as any other file, so every warning is seen; then the Make
+    alone over the side file, with -m (_write_make).
+    """
+    try:
+        result = run_exiftool_with_args_file(args, timeout=timeout)
+        neutral = False
+    except subprocess.CalledProcessError as exc:
+        errors = exiftool_warnings(exc.stderr or "")[1]
+        if (len(errors) != 1 or not errors[0].startswith(_NOTE_ERROR)
+                or not (make is None or (isinstance(make, str) and not _needs_value_file(make)))
+                or not (maker_note(img_path) or b"").startswith(SILVERFAST_NOTE)):
+            raise
+        _remove_quietly(tmp)
+        result = run_exiftool_with_args_file([*args[:-1], f"-IFD0:Make={_NEUTRAL_MAKE}", args[-1]], timeout=timeout)
+        neutral = True
+    if tmp.exists():  # else the caller says so
+        if new_digest:
+            result.stderr += refresh_digest(tmp, timeout)
+        if neutral:
+            _write_make(tmp, make, timeout)
+    return result
+
+
+def _write_make(tmp: Path, make: Optional[str], timeout: int) -> None:
+    """
+    Write the Make, and nothing else, into a side file with SilverFast's
+    maker note, past ExifTool's error about that note. -m would hide a minor
+    warning, so what it did is read from the file's own structure: no other
+    tag of any page may have changed. Raises SideFileError if one has, or if
+    ExifTool says anything but that it could not read the note.
+    """
+    def entries() -> Dict[Tuple[str, int], Tuple[int, int, bytes]]:
+        with open(tmp, "rb") as f:
+            return {key: value for key, value in tiff_entries(f).items() if key[1] not in _OFFSET_TAGS}
+
+    try:
+        before = entries()
+        result = run_exiftool_with_args_file(
+            ["-m", "-q", "-P", "-overwrite_original", "-IFD0:Make=" if make is None else f"-IFD0:Make#^={make}",
+             _abs(tmp)], timeout=timeout)
+        after = entries()
+    except (LayoutError, struct.error) as exc:
+        raise SideFileError(f"the structure of its new version cannot be read ({exc})")
+    said = [line for line in result.stderr.splitlines() if line.strip() and not line.startswith(_NOTE_WARNING)]
+    changed = sorted(key for key in set(before) | set(after)
+                     if before.get(key) != after.get(key) and key != ("IFD0", 271))
+    if said or changed:
+        raise SideFileError("writing the Make next to SilverFast's maker note did more than that ("
+                            + "; ".join(said + [f"tag {tag} of {where}" for where, tag in changed]) + ")")
+
+
 def refresh_digest(path: Path, timeout: int) -> str:
     """
     Make the IPTCDigest of a side file the one of its IPTC block, if it is
@@ -3417,13 +3604,14 @@ def apply_exif_commands(
     timeout: int = 60,
     out_path: Optional[Path] = None,
     new_digest: bool = False,
+    make: Any = None,
 ) -> Optional[subprocess.CompletedProcess]:
     """
     Apply ExifTool commands to an image. Returns ExifTool's result (with its
     stderr: see exiftool_warnings), or None if it failed. With out_path,
     ExifTool writes the new version there and the image is not touched
-    (backup_and_apply checks it before it replaces the image). new_digest:
-    make its IPTCDigest current as well (refresh_digest).
+    (backup_and_apply checks it before it replaces the image). new_digest,
+    make: see write_side_file.
     """
     if not commands:
         return subprocess.CompletedProcess([], 0, "", "")
@@ -3454,11 +3642,11 @@ def apply_exif_commands(
 
     try:
         mtime_ns = image_path.stat().st_mtime_ns
-        result = run_exiftool_with_args_file(args, timeout=timeout)
         if out_path is None:
+            result = run_exiftool_with_args_file(args, timeout=timeout)
             keep_mtime(image_path, mtime_ns)
-        elif new_digest and out_path.exists():
-            result.stderr += refresh_digest(out_path, timeout)
+        else:
+            result = write_side_file(args, image_path, out_path, make, timeout, new_digest)
         logger.debug(f"ExifTool OK: {image_path}")
         return result
     except subprocess.CalledProcessError as exc:
@@ -3467,7 +3655,7 @@ def apply_exif_commands(
     except subprocess.TimeoutExpired:
         logger.error(f"Timeout writing EXIF to '{image_path}'")
         return None
-    except (OSError, ValueError, IndexError) as exc:
+    except (OSError, ValueError, IndexError, SideFileError) as exc:
         logger.error(f"Failed to write EXIF to '{image_path}': {exc}")
         return None
 

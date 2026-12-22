@@ -12,6 +12,7 @@ import contextlib
 import io
 import shutil
 import struct
+import subprocess
 import sys
 import unicodedata
 import unittest
@@ -548,6 +549,126 @@ class TestUserComment(TextCase):
         self.apply(img.parent, self.INI.replace("Olympus", "Nikon").replace("Pen-F", "F3"))
         self.assertEqual(self.comment(img), f"Film: {GOLD}")
         self.assertEqual(self.tags(img, "IFD0:Make", "IFD0:Model"), ["Nikon", "F3"])
+
+
+class TestMakerNotes(TextCase):
+    """SilverFast's note does not stop a file; a camera's notes must read the same after the write."""
+
+    def silverfast(self, name: str = "a.tif", **more: Any) -> Path:
+        if name.endswith("tif") and not HAS_TIFFFILE:
+            self.skipTest("tifffile not installed")
+        return self.roll(name, **{"exif": sorted([*exif_dates(shapes.OLD), shapes.SILVERFAST_NOTE]), **more})
+
+    def spy(self, answer: Callable[[List[str], Any], Any] = lambda args, result: result) -> Any:
+        """Record every write; answer may change what ExifTool says or wrote."""
+        real, self.writes = fmi.run_exiftool_with_args_file, []
+
+        def run(args: Any, timeout: int = 60) -> Any:
+            if "-P" in args:
+                self.writes.append(list(args))
+            return answer(list(args), real(args, timeout=timeout))
+
+        return mock.patch.object(fmi, "run_exiftool_with_args_file", run)
+
+    def test_reads_the_note(self) -> None:
+        self.assertEqual(len(shapes.SILVERFAST_NOTE[2]), 130)
+        for name in ("a.tif", "a.jpg"):
+            self.assertEqual(fmi.maker_note(self.silverfast(name)), shapes.SILVERFAST_NOTE[2])
+        self.assertIsNone(fmi.maker_note(self.roll("b.jpg")))
+        self.assertIsNone(fmi.maker_note(self.roll("c.jpg", exif=None)))
+        self.assertIsNone(fmi.maker_note(self.write_metadata(self.tmp, "x", "x.txt")))
+
+    def test_only_the_make_is_written_past_the_error(self) -> None:
+        img = self.silverfast()
+        with self.spy():
+            self.assertEqual(self.run_here(img.parent, camera_make="Canon", iso="200")[0], (1, 0, 0))
+        self.assertEqual(["-m" in args for args in self.writes], [False, False, True])
+        self.assertEqual([a for a in self.writes[2] if a.startswith("-") and "=" in a], ["-IFD0:Make#^=Canon"])
+        self.assertEqual(self.tags(img, "IFD0:Make", "ExifIFD:ISO"), ["Canon", "200"])
+        for make in ("Olympus", "Leica"):  # no error with these: one write
+            with self.spy():
+                self.assertEqual(self.run_here(img.parent, camera_make=make)[0], (1, 0, 0))
+            self.assertEqual(["-m" in args for args in self.writes], [False])
+
+    def test_other_warnings_and_changes_are_still_failures(self) -> None:
+        """What -m could hide or do: a warning in the first step, another one or another change in the last."""
+        def says(line: str, last: bool) -> Callable[[List[str], Any], Any]:
+            def answer(args: List[str], result: Any) -> Any:
+                if "-P" in args and ("-m" in args) == last:
+                    result.stderr += line + "\n"
+                return result
+            return answer
+
+        def writes(*more: str) -> Callable[[List[str], Any], Any]:
+            def answer(args: List[str], result: Any) -> Any:
+                if "-m" in args:
+                    subprocess.run(["exiftool", "-m", "-q", "-overwrite_original", *more, args[-1]],
+                                   stdin=subprocess.DEVNULL, check=True, capture_output=True)
+                return result
+            return answer
+
+        img = self.silverfast()
+        raw = img.read_bytes()
+        for answer, reason in (
+            (says("Warning: [Minor] X exceeds length limit (truncated)", False), "exceeds length limit"),
+            (says("Warning: something else", True), "something else"),
+            (writes("-IFD0:Software=x"), "tag 305 of IFD0"),
+            (writes("-ExifIFD:ISO=100"), "tag 34855 of IFD0.Exif"),
+            (writes("-MakerNotes:All="), "tag 37500 of IFD0.Exif"),
+            (writes("-XMP-dc:Subject=x"), "tag 700 of IFD0"),
+        ):
+            with self.subTest(reason), self.spy(answer):
+                counts, log = self.run_here(img.parent, camera_make="Canon", iso="200")
+                self.assertEqual((counts, img.read_bytes()), ((0, 1, 0), raw), log)
+                self.assertIn(reason, log)
+                self.assertEqual([p.name for p in img.parent.iterdir()], [img.name])
+                self.assertFalse(fmi.backup_path_for(img, self.backups).exists())
+
+    def test_the_same_error_without_silverfasts_note_is_still_a_refusal(self) -> None:
+        img = self.silverfast(exif=sorted([*exif_dates(shapes.OLD), (0x927C, 7, b"XYZ1\0" + bytes(125))]))
+        raw = img.read_bytes()
+        with self.spy():
+            counts, log = self.run_here(img.parent, camera_make="Canon")
+        self.assertEqual((counts, img.read_bytes()), ((0, 1, 0), raw))
+        self.assertIn("Maker notes could not be parsed", log)
+        self.assertFalse(any("-m" in args for args in self.writes))
+
+    def test_restore_when_the_make_stays_the_cameras(self) -> None:
+        """A scan whose own Make is Canon (a CanoScan): every write of it needs the second step."""
+        img = self.silverfast(make="Canon")
+        before = self.dump(img)
+        self.assertEqual(self.run_here(img.parent, film=FUJI, iso="200", date="2023-03-01")[0], (1, 0, 0))
+        self.assertEqual(self.run_here(img.parent, film=FUJI, iso="200", date="2023-03-01")[0], (0, 0, 0))
+        self.assertEqual(self.restore_here(img.parent)[0], (1, 0, 1))
+        self.assert_same_file(before, img, "restore")
+        self.assertEqual(fmi.maker_note(img), shapes.SILVERFAST_NOTE[2])
+
+    def canon_photo(self, folder: str) -> Path:
+        """A photo with a Canon maker note: an IFD with one text, pointed to from the start of the EXIF segment."""
+        text = b"Canon Test 123\0\0"
+        note = struct.pack("<HHHII", 1, 6, 2, len(text), 0xAABBCCDD) + struct.pack("<I", 0) + text
+        img = self.roll(folder=folder, make="Canon",
+                        exif=sorted([*exif_dates(shapes.OLD), *shapes.CAMERA, (0x927C, 7, note)]))
+        raw = img.read_bytes()
+        at = raw.index(note) + 18 - (raw.index(b"Exif\0\0") + 6)
+        img.write_bytes(raw.replace(struct.pack("<I", 0xAABBCCDD), struct.pack("<I", at)))
+        self.assertEqual(self.dump(img).get("Canon:CanonImageType"), "Canon Test 123")
+        return img
+
+    def test_a_cameras_notes_that_the_new_make_breaks_refuse_the_file(self) -> None:
+        img = self.canon_photo("r1")
+        raw = img.read_bytes()
+        output = self.apply(img.parent, "camera_make=Olympus\nfilm=x\n", "--include-camera-files", rc=1)
+        self.assertIn("the camera's maker notes do not read the same", output)
+        self.assertIn("CanonImageType", output)
+        self.assertEqual(img.read_bytes(), raw)
+        self.assertFalse(fmi.backup_path_for(img, self.backups).exists())
+        img = self.canon_photo("r2")  # a film shot on a Canon, copied with a Canon
+        before = self.dump(img)
+        self.apply(img.parent, "camera_make=Canon\ncamera_model=AE-1\nfilm=x\n", "--include-camera-files")
+        self.assertEqual(self.tags(img, "IFD0:Model", "Canon:CanonImageType"), ["AE-1", "Canon Test 123"])
+        self.assertEqual(self.restore(img.parent).returncode, 0)
+        self.assert_same_file(before, img, "restore")
 
 
 def _charset_test(name: str, file_name: str) -> Any:

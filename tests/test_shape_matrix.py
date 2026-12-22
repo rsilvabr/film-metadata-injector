@@ -59,6 +59,9 @@ class MatrixCase(RestoreTestCase):
         changed = {t: (before.get(t), after.get(t)) for t in set(before) | set(after)
                    if before.get(t) != after.get(t) and t not in MANAGED
                    and not (t in CREATED_WITH_A_BLOCK and t not in before)}
+        if (fmi.maker_note(img) or b"").startswith(fmi.SILVERFAST_NOTE):
+            # With the camera's Make ExifTool no longer shows the note; walk compares its bytes.
+            changed.pop("ExifIFD:MakerNoteUnknownBinary", None)
         self.assertEqual(changed, {}, f"{step}: tags the script does not manage changed")
 
     def refuse(self, folder: Path, img: Path, reason: str, *options: str) -> None:
@@ -96,9 +99,11 @@ class MatrixCase(RestoreTestCase):
         raw, mtime, before = img.read_bytes(), img.stat().st_mtime_ns, self.dump(img)
         is_tiff = img.suffix == ".tif"
         pages = read_tiff_pages(img) if is_tiff else None
+        note = fmi.maker_note(img)
 
         def same_image(step: str) -> None:
             self.assertEqual(img.stat().st_mtime_ns, mtime, f"{step}: modified date")
+            self.assertEqual(fmi.maker_note(img), note, f"{step}: maker note")
             if is_tiff:
                 self.assertEqual(read_tiff_pages(img), pages, f"{step}: pages, their pixels and SubfileType")
             self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted([img.name, ini.name]), step)
