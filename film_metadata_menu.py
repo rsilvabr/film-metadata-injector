@@ -48,9 +48,7 @@ console = Console()
 # ---------------------------------------------------------------------------
 @dataclass
 class MenuConfig:
-    default_workers: int = 4
-    default_threshold: str = "2015-01-01"
-    default_dedup: str = "normalize"
+    default_workers: int = 2
     # Where the injector keeps its backups (outside the photo library).
     # None = the injector's default, under the user's profile.
     backup_root: Optional[str] = None
@@ -58,8 +56,6 @@ class MenuConfig:
     last_path: Optional[str] = None
     last_recursive: Optional[bool] = None
     last_workers: Optional[int] = None
-    last_threshold: Optional[str] = None
-    last_dedup: Optional[str] = None
     last_timeout: Optional[int] = None
     last_cleanup: Optional[bool] = None
 
@@ -202,7 +198,7 @@ def check_dependencies() -> bool:
     if importlib.util.find_spec("yaml") is not None:
         status.append("[green][OK] pyyaml[/green]")
     else:
-        status.append("[yellow][!] pyyaml (YAML disabled)[/yellow]")
+        status.append("[yellow][!] pyyaml (only .ini files)[/yellow]")
 
     status.append("[green][OK] rich[/green]")
 
@@ -230,14 +226,13 @@ def build_args(params: Dict[str, Any], apply: bool) -> List[str]:
         args.append("--recursive")
     if params.get("workers") and params["workers"] != 1:
         args += ["--workers", str(params["workers"])]
-    if params.get("threshold"):
-        args += ["--scanner-threshold", str(params["threshold"])]
-    if params.get("dedup") and params["dedup"] != "normalize":
-        args += ["--dedup-mode", params["dedup"]]
+
     if params.get("timeout"):
         args += ["--timeout", str(params["timeout"])]
     if params.get("cleanup"):
         args.append("--cleanup-xmp-dtd")
+    if params.get("details"):
+        args.append("--details")
     if params.get("backup_root"):
         args += ["--backup-root", str(params["backup_root"])]
     return args
@@ -255,8 +250,7 @@ def save_session(cfg: ConfigManager, params: Dict[str, Any]) -> None:
     c.last_path = str(params["path"])
     c.last_recursive = params.get("recursive")
     c.last_workers = params.get("workers")
-    c.last_threshold = params.get("threshold")
-    c.last_dedup = params.get("dedup")
+
     c.last_timeout = params.get("timeout")
     c.last_cleanup = params.get("cleanup")
     cfg.save()
@@ -300,13 +294,7 @@ def wizard_new_run(cfg: ConfigManager, preset: Optional[Dict[str, Any]] = None) 
     console.print(Panel("Step 2/4 - Options", box=box.ROUNDED))
     workers = ask_int("Parallel workers",
                       src.get("last_workers") or c.last_workers or c.default_workers)
-    threshold = ask("Scanner-garbage date threshold (YYYY-MM-DD)",
-                    src.get("last_threshold") or c.last_threshold or c.default_threshold)
-    if FMI_AVAILABLE and fmi.parse_date(threshold) is None:
-        console.print(f"[red]Invalid date, using default {c.default_threshold}.[/red]")
-        threshold = c.default_threshold
-    dedup = ask_choice("Keyword dedup mode", ["normalize", "preserve"],
-                       src.get("last_dedup") or c.last_dedup or c.default_dedup)
+
     # "auto" has to be typeable: ask() returns the default on an empty answer, so
     # once a timeout is stored there would otherwise be no way back to auto.
     timeout_raw = ask("ExifTool timeout in seconds ('auto' to scale by file size)",
@@ -317,8 +305,7 @@ def wizard_new_run(cfg: ConfigManager, preset: Optional[Dict[str, Any]] = None) 
     backup_root = ask_backup_root(cfg, folder)
 
     params: Dict[str, Any] = {
-        "path": folder, "recursive": recursive, "workers": workers,
-        "threshold": threshold, "dedup": dedup, "timeout": timeout,
+        "path": folder, "recursive": recursive, "workers": workers, "timeout": timeout,
         "cleanup": cleanup, "backup_root": backup_root,
     }
 
@@ -330,8 +317,6 @@ def wizard_new_run(cfg: ConfigManager, preset: Optional[Dict[str, Any]] = None) 
         ("Folder", str(folder)),
         ("Recursive", "yes" if recursive else "no"),
         ("Workers", str(workers)),
-        ("Threshold", threshold),
-        ("Dedup mode", dedup),
         ("Timeout", f"{timeout}s" if timeout else "auto (60s + 1s/MB)"),
         ("Cleanup XMP DTD", "yes" if cleanup else "no"),
         ("Backups", backup_root),
@@ -343,13 +328,17 @@ def wizard_new_run(cfg: ConfigManager, preset: Optional[Dict[str, Any]] = None) 
     if not ask_yes_no("Run dry-run now?", True):
         return
 
+    # Not kept with the settings: a table of every change is for a few rolls.
+    params["details"] = ask_yes_no("List every change of every image?", False)
     rc = run_injector(params, apply=False)
+    params["details"] = False
     save_session(cfg, params)
 
     if rc != 0:
-        console.print(f"[red]Dry-run exited with code {rc}.[/red]")
-        pause()
-        return
+        console.print("[yellow]Some images or folders cannot be written (see the reasons above).[/yellow]")
+        if not ask_yes_no("Go on with the others?", False):
+            pause()
+            return
 
     console.print()
     console.print(f"[dim]Before each file is written, its original tags are saved under {backup_root} "
@@ -396,6 +385,16 @@ FIELDS = [
 ]
 
 
+def ini_line(key: str, value: str) -> str:
+    """One line of an INI file that reads back as this value (see fmi.ini_value), quoted only if it must be."""
+    if not FMI_AVAILABLE or fmi.ini_value(value) == value:
+        return f"{key}={value}"
+    for quote in ('"', "'"):
+        if fmi.ini_value(f"{quote}{value}{quote}") == value:
+            return f"{key}={quote}{value}{quote}"
+    return f'{key}="' + value.replace('"', "'") + '"'
+
+
 def wizard_create_metadata(folder: Optional[Path] = None) -> None:
     console.print(Panel("Create film-metadata file (empty fields are omitted)", box=box.ROUNDED))
 
@@ -412,7 +411,7 @@ def wizard_create_metadata(folder: Optional[Path] = None) -> None:
         if not ask_yes_no("Overwrite it?", False):
             return
 
-    fmt = ask_choice("Format", ["yaml", "ini"], "yaml")
+    fmt = ask_choice("Format", ["ini", "yaml"], "ini")
     filename = folder / f"film-metadata.{fmt}"
 
     values: Dict[str, str] = {}
@@ -430,10 +429,13 @@ def wizard_create_metadata(folder: Optional[Path] = None) -> None:
                     console.print("[red]Use: roll, exact or unknown (or empty to skip).[/red]")
                     continue
                 value = value.lower()
-            elif key == "iso":
-                if not value.isdigit():
-                    console.print("[red]ISO must be a number (or empty to skip).[/red]")
-                    continue
+            elif key == "camera_model" and "camera_make" not in values:
+                console.print("[red]A camera model needs a camera make (left empty above): skipped.[/red]")
+                break
+            problem = fmi.metadata_problem({"camera_make": "x", key: value}) if FMI_AVAILABLE else None
+            if problem:
+                console.print(f"[red]{problem} (or empty to skip).[/red]")
+                continue
             values[key] = value
             break
 
@@ -447,12 +449,7 @@ def wizard_create_metadata(folder: Optional[Path] = None) -> None:
         lines.append("; One folder = one film roll")
         for key, _, _ in FIELDS:
             if key in values:
-                v = values[key]
-                # " ;" starts an inline comment in INI; quote so the reader keeps
-                # the whole note instead of truncating it there.
-                if " ;" in v:
-                    v = '"' + v.replace('"', "'") + '"'
-                lines.append(f"{key}={v}")
+                lines.append(ini_line(key, values[key]))
     else:
         lines.append("# One folder = one film roll")
         for key, _, _ in FIELDS:
@@ -537,10 +534,8 @@ def menu_settings(cfg: ConfigManager) -> None:
     while True:
         console.print(Panel(
             f"  1  Default workers          [{c.default_workers}]\n"
-            f"  2  Default threshold        [{c.default_threshold}]\n"
-            f"  3  Default dedup mode       [{c.default_dedup}]\n"
-            f"  4  Backup folder            [{backup_root_of(cfg)}]\n"
-            f"  5  Reset all settings\n"
+            f"  2  Backup folder            [{backup_root_of(cfg)}]\n"
+            f"  3  Reset all settings\n"
             f"  0  Back\n"
             f"[dim]Config file: {cfg.config_path}[/dim]",
             title="Default Settings", box=box.ROUNDED))
@@ -549,20 +544,10 @@ def menu_settings(cfg: ConfigManager) -> None:
             c.default_workers = ask_int("Default workers", c.default_workers)
             cfg.save()
         elif choice == "2":
-            t = ask("Default threshold (YYYY-MM-DD)", c.default_threshold)
-            if FMI_AVAILABLE and fmi.parse_date(t) is None:
-                console.print("[red]Invalid date - not saved.[/red]")
-            else:
-                c.default_threshold = t
-                cfg.save()
-        elif choice == "3":
-            c.default_dedup = ask_choice("Default dedup mode", ["normalize", "preserve"], c.default_dedup)
-            cfg.save()
-        elif choice == "4":
             value = ask("Backup folder (outside the photo library)", backup_root_of(cfg))
             c.backup_root = str(Path(value).expanduser()) if value else None
             cfg.save()
-        elif choice == "5":
+        elif choice == "3":
             if ask_yes_no("Reset ALL settings and presets?", False):
                 cfg.config = MenuConfig()
                 cfg.save()
