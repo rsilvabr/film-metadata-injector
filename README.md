@@ -184,6 +184,7 @@ When a scan has no EXIF block, ExifTool creates one with `ExifVersion`, `ColorSp
 
   `--restore` puts the scanner's `Make` back and ends all of this. Not every make causes it: Canon, Nikon and Minolta do, Olympus does not.
 - **The Frontier's** maker note (frame and order number) is kept, but programs no longer show it once `Make` is the camera's. It shows again after a restore.
+- **Damaged maker notes** refuse the file, in the dry run too, if ExifTool will not write it with the `Make` it came with: with `Make=Canon` ExifTool copies a damaged Frontier note without a look, and then the restore could never put the Frontier's `Make` back. v1.1.0-dev5 and older wrote such a JPEG. `--restore` fails on it, leaves it as it is and says where the original values are; on a copy, ExifTool writes them back with `-m`.
 - **A camera's** maker notes (`--include-camera-files`) must read the same after the write. If they do not, because of the new `Make` or `Model`, the file is refused.
 
 ### Comprehensive UserComment Format
@@ -285,7 +286,7 @@ Says, without modifying any file, what **would** be changed: one line per folder
 
 It reads the backups (to know which values the script itself wrote) but never creates the backup folder, so give it the same `--backup-root` as the `--apply`.
 
-It names the images that `--apply` will refuse as far as reading tells: the metadata shapes below, a file that is not what its name says, a damaged EXIF directory, IPTC records out of order, maker notes that ExifTool cannot read with the new `Make`. What it cannot know: whether a camera's own maker notes survive the new `Make` and `Model` (`--include-camera-files`; it says so for each file), and damage that ExifTool meets only when it writes. Such an image is refused at the write, and stays as it is.
+It names the images that `--apply` will refuse as far as reading tells: the metadata shapes below, a file that is not what its name says, a damaged EXIF directory, IPTC records out of order, maker notes that ExifTool cannot read with the new `Make` or cannot write back with the old one, a file marked read-only. What it cannot know: whether a camera's own maker notes survive the new `Make` and `Model` (`--include-camera-files`; it says so for each file), and damage that ExifTool meets only when it writes. Such an image is refused at the write, and stays as it is.
 
 ### Apply changes
 
@@ -378,6 +379,8 @@ If a value the run would change cannot be written back exactly (for example a `U
 
 Any other shape — EXIF only on page 2 or in a SubIFD, XMP only on page 2 or only in the Photoshop block, IPTC only in the Photoshop block or on page 2 (ExifTool's `IPTC2`, which it cannot write back), two blocks of a kind (also a second or third IPTC block inside the Photoshop data: `IPTC2`, `IPTC3`) — is refused before anything is written, with the reason, and the file is not touched. So are three shapes in which ExifTool would write the keywords into an IPTC block that its own reader does not show (so the backup would never see them and the restore could never take them out): a Photoshop record of the rare types `PHUT`, `DCSR`, `AgHg` or `MeSa`; an old `Adobe_Photoshop2.5:` APP13 segment; an IPTC block whose datasets are damaged (they must cover the block, NUL padding allowed only after the last one).
 
+A TIFF with the same EXIF block on every page comes from an older multi-page JXL of jxl-photo. It is refused too, but if the blocks are equal and nothing else is in the way, the message names the ExifTool line that writes a copy with the block on page 1 only.
+
 **Checked after the write too.** ExifTool writes the new version to a side file next to the image (`<name>.fmi-write-tmp`). The script reads that file's blocks back: if ExifTool added, moved or duplicated a block anywhere but where the image had none, or its tags cannot be read back, or any value the run wrote does not read back exactly as it was meant, or a maker note did not survive, or its image data (ImageDataHash; for a TIFF also the pixels of page 1) is not the image's, the side file is thrown away, the image is never replaced (same bytes, same pixels), and the run says why and exits with code 1. Otherwise the side file replaces the image in one rename. A side file left by a killed run is removed by the next run of that image. The restore writes the same way: the restored version goes to the side file, is read back (its image data checked too), and replaces the image in one rename, so a killed restore leaves the image as it was. The side file's name is given to ExifTool with every `%` escaped, so folder and file names with ExifTool's format codes (`%c`, `%d`, `50%`) work. If another program holds the image open (a viewer, Explorer's preview, an indexer), the rename is tried again for about 1.5 s; if it still fails, the image is not changed and the run exits with code 1.
 
 **A warning from ExifTool is a failure.** ExifTool can write a file and warn that a value was cut or replaced. The script then throws the side file away, leaves the image as it was and shows the warning. Only ExifTool's own `[minor]` warnings are let through (shown with `--verbose`).
@@ -422,7 +425,7 @@ python film_metadata_injector.py /path/to/folder --restore --recursive --backup-
 
 A file whose managed tags already match the backup is not rewritten at all, so restoring twice is safe, and a file the run never changed is never touched.
 
-"Back to the original" means every tag is equal, not every byte: ExifTool lays out the EXIF and XMP blocks again when it writes (and fixes small things such as a wrong XMP namespace URI), so a restored file is usually not byte-identical to the original. Bytes that no reader reads are not kept either: junk after the last Photoshop record, an empty IPTC resource, an IPTC resource split over two APP13 segments (joined into one), an XMP segment that is not XML, and stale extended-XMP parts (`HasExtendedXMP` is recomputed). Empty XMP lists disappear when ExifTool writes the packet again. An IPTC block of a TIFF whose length is not a multiple of 4 gets padded, and an `IPTCDigest` made without the padding then no longer matches it.
+"Back to the original" means every tag is equal, not every byte: ExifTool lays out the EXIF and XMP blocks again when it writes (and fixes small things such as a wrong XMP namespace URI), so a restored file is usually not byte-identical to the original. Bytes that no reader reads are not kept either: junk after the last Photoshop record, an empty IPTC resource, an IPTC resource split over two APP13 segments (joined into one), an XMP segment that is not XML, and stale extended-XMP parts (`HasExtendedXMP` is recomputed). Empty XMP lists disappear when ExifTool writes the packet again. An IPTC block of a TIFF whose length is not a multiple of 4 gets padded, and an `IPTCDigest` made without the padding then no longer matches it. A digest that the script kept current moves to the end of the Photoshop block, with the same bytes; programs find these records by number. An `Artist` or `Copyright` made of spaces only (some cameras write them) comes back as an empty text, and an empty `dc:rights` list as one empty entry. If a scan had no XMP and another program later deleted one of the script's XMP fields, the restore can end with "did not give back the exact value of XMPToolkit" and exit code 1 although everything is back; the next restore is quiet.
 
 **Keyword lists that another program rewrote.** If Lightroom or another program changed a keyword list after the script, the restore leaves that whole list as it is, the film name included, and says so. The UTF-8 mark the script gave an IPTC block also stays, as long as another program's text in the block may need it.
 
@@ -507,6 +510,8 @@ With `--details`:
 - [ ] Support for DNG and other scanner RAW formats
 
 ## Version
+
+**v1.1.0-dev6** (2026-12-23, development build) — a file whose damaged maker notes would stop the restore is not written; the dry run names read-only files; the message for a TIFF with the same EXIF block on every page says what to do; the menu keeps quotes inside a value. See [BUGS_FIXED.md](BUGS_FIXED.md).
 
 **v1.1.0-dev5** (2026-12-22, development build) — new fields: `roll`, `lab_no`, `headline`, `author` and `copyright` (also `--author`, `--copyright`, `--copyright-from`); the tags that ExifTool invents for a scan without EXIF are left out. See [BUGS_FIXED.md](BUGS_FIXED.md).
 

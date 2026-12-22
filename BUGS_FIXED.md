@@ -982,3 +982,28 @@ Regression tests: `tests/test_keywords_iptc.py`, new rows in `tests/shapes.py` +
 - A `©` cannot go into an IPTC block that is not marked as UTF-8 and holds other text: the file is refused. `(c)` can.
 - A file whose IPTC block has two headlines, copyright notices or job identifiers is refused (the backup cannot put both back).
 - Without the backups the script does not know its own earlier author, copyright, headline or roll: a correction is not written then, with a warning.
+
+---
+
+## v1.1.0-dev6 — The minors of the round 5 check
+
+### A file with damaged maker notes could be written and never restored
+**Severity:** MEDIUM (no scan that has it is known)
+
+**What it did:** ExifTool chooses by the `Make` how to read a maker note. With `Make=Canon` it copied the damaged note of a Frontier JPEG without a look; when the restore gave the Frontier's `Make` back, it found the damage and refused the file ("Bad MakerNotes offset"). The same happened to a TIFF with a note that ExifTool cannot read with the file's old `Make` (a Frontier's or an unknown note under Canon or Nikon). With other cameras the write itself was refused, which the dry run did not say.
+
+**Fix:** before the write ExifTool is asked whether it would write the file with its original `Make` and `Model`, and once more for the new version. If not, the file is refused, in the dry run too. On a file that an earlier version wrote, nothing more is written, and the failed restore says how to get the original values back.
+
+### The dry run did not name read-only files
+**Severity:** LOW
+
+**What it did:** the dry run said "would change"; the apply refused the file with "another program may be holding it open".
+
+**Fix:** the dry run, the apply and the restore say that the file is marked read-only.
+
+### Also changed
+- The message for a TIFF with an EXIF block on several pages says whether the blocks are equal, and if they are, names the ExifTool line that writes a copy with one block.
+- The menu dropped a quote at the start or the end of an answer (`"Summer" trip` became `Summer" trip`). Only quotes around the whole answer are dropped now.
+
+### Known limits
+- Listed in the README under the restore: `Artist` and `Copyright` made of spaces only, an empty `dc:rights` list, the place of the IPTC digest in the Photoshop block, a failed restore that names only `XMPToolkit`.
