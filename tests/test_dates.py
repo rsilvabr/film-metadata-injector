@@ -226,8 +226,37 @@ class TestDateTheBackupDoesNotKnow(DatesCase):
             self.assertIs(fmi.is_frame_date(value, wanted, count), expected, value)
 
     def test_a_time_added_to_the_metadata_file_replaces_it(self) -> None:
-        self.assertEqual(self.commands({DTO: "2023:03:01 00:00:07"}, {"date": "2023-03-01 14:30:00"}),
-                         {"-EXIF:DateTimeOriginal": "2023:03:01 14:30:00"})
+        with self.assertLogs("film_metadata_injector", "INFO") as logs:
+            self.assertEqual(self.commands({DTO: "2023:03:01 00:00:07"}, {"date": "2023-03-01 14:30:00"}),
+                             {"-EXIF:DateTimeOriginal": "2023:03:01 14:30:00"})
+        self.assertIn("2023:03:01 00:00:07", logs.output[0])
+        self.assertIn("only in the backup", logs.output[0])
+
+    def test_a_fraction_or_a_zone_makes_it_a_real_date(self) -> None:
+        """Round 3 check, minor 2: this tool writes neither, so it is a scan just after midnight on the roll's day."""
+        real = "2023:03:01 00:03:12"
+        for more, moved in (({shapes.SUB_O: "65"}, {"-EXIF:SubSecTimeDigitized": "65"}),
+                            ({shapes.OFF_O: "+09:00"}, {"-EXIF:OffsetTimeDigitized": "+09:00"})):
+            out = self.commands({DTO: real, **more}, {"date": "2023-03-01"})
+            self.assertEqual(out["-EXIF:DateTimeOriginal"], shapes.V)
+            self.assertEqual(out["-EXIF:CreateDate"], real)
+            self.assertEqual({k: v for k, v in out.items() if "Digitized" in k and k.startswith("-EXIF")}, moved)
+        self.assertEqual(self.commands({DTO: real, shapes.SUB_O: "  "}, {"date": "2023-03-01"}), {}, "a blank one says nothing")
+        self.assertEqual(self.commands({DTO: real, shapes.SUB_O: "65"}, {"date": "2023-03-01"}, own={DTO: None}),
+                         {"-EXIF:SubSecTimeOriginal=": ""}, "the backup knows the date")
+
+    def test_nothing_is_dropped_without_a_word(self) -> None:
+        real = "2019:08:15 15:02:12"
+        for snapshot, metadata, said in (
+            ({DTO: real, CREATE: SCANNED, shapes.SUB_O: "65", shapes.OFF_O: "+09:00"}, {"date": "2023-03-01"},
+             (real, "SubSecTimeOriginal (65) and OffsetTimeOriginal (+09:00)")),
+            ({shapes.OFF_O: "+09:00"}, {"date": "2023-03-01"}, ("OffsetTimeOriginal (+09:00)",)),
+            ({DTO: real}, {"date": "2023-03-01", "scan_date": "2024-03-10"}, (real, "scan_date 2024:03:10")),
+        ):
+            with self.assertLogs("film_metadata_injector", "INFO") as logs:
+                self.commands(snapshot, metadata)
+            for text in said:
+                self.assertIn(text, "\n".join(logs.output))
 
     def test_a_date_another_program_set_to_midnight_is_still_its_own(self) -> None:
         snapshot = {DTO: "2023:03:01 00:00:02"}

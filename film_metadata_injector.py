@@ -780,7 +780,8 @@ def date_commands(
     - a date this tool wrote and another program changed: left, with a warning;
     - a date in the form this tool gives to a frame of this very day, which
       the backup does not know (is_frame_date: a roll written by v1.0.0, a
-      folder moved away from its backups): taken for the tool's own;
+      folder moved away from its backups): taken for the tool's own. With a
+      fraction of a second or a time zone it is not: this tool writes none;
     - any other date: replaced, and moved to CreateDate and
       XMP-exif:DateTimeDigitized if neither has a date and there is no
       scan_date;
@@ -823,6 +824,7 @@ def date_commands(
     if str(metadata.get("date_precision") or "").strip().lower() == "unknown":
         date_raw = ""
     scan_date = str(metadata.get("scan_date") or "")
+    scan_wanted = exif_datetime_of(scan_date) if scan_date else ""
     if date_raw or scan_date:
         elsewhere = sorted(
             t for t in snapshot
@@ -845,8 +847,13 @@ def date_commands(
         """
         old = _old_date(value)
         holder = _XMP_DTD if is_blank_date(snapshot.get(_CREATE)) and not cleanup_xmp_dtd else _CREATE
-        scanned = snapshot.get(holder)
-        if old is None or scan_date:
+        scanned = scan_wanted if scan_date else snapshot.get(holder)
+        if old is None:
+            return None
+        if scan_date:
+            if not (_says_date(value, scanned) or _says_date(scanned, old[0])):
+                logger.info(f"{name}: {tag.replace('ExifIFD:', '')} ({value}) is replaced; the metadata file gives "
+                            f"the scan_date {scanned}, so the old date is only in the backup.")
             return None
         if is_blank_date(scanned) or (holder == _XMP_DTD and _says_date(scanned, old[0])):
             return old
@@ -861,8 +868,13 @@ def date_commands(
         wanted = frame_datetime(date_raw, index)
         if present == wanted or is_blank_date(present):
             result = wanted
-        elif _DTO in own or (_DTO not in changed_since and is_frame_date(present, wanted, count)):
+        elif _DTO in own or (_DTO not in changed_since and is_frame_date(present, wanted, count)
+                             and not filled(_SUBSEC_O) and not filled(_OFFSET_O)):
             result = present if present[:10] == wanted[:10] and not has_time(date_raw) else wanted
+            if _DTO not in own and result != present:
+                logger.info(f"{name}: DateTimeOriginal ({present}) is taken for the date an earlier run gave this "
+                            f"frame, though the backup does not know it; replaced by {result}, so it is only in the "
+                            "backup.")
         elif _DTO in changed_since:
             logger.warning(
                 f"{name}: DateTimeOriginal was changed by another program after this tool wrote it "
@@ -880,11 +892,15 @@ def date_commands(
             moved, moved_from = replaced(day, _IPTC_DATE), _IPTC_DATE
         put(_DTO, result if result is not None else present, "date")
         if result is not None:
+            gone = [f"{t.partition(':')[2]} ({snapshot[t]})" for t in (_SUBSEC_O, _OFFSET_O)
+                    if filled(t) and t not in edited]
+            if gone and not (moved and moved_from == _DTO):
+                logger.info(f"{name}: {' and '.join(gone)} belonged to the old date and is deleted; only in the backup.")
             drop(_SUBSEC_O, "date (fraction of the old date)")
             drop(_OFFSET_O, "date (time zone of the old date)")
 
     if scan_date:
-        wanted = exif_datetime_of(scan_date)
+        wanted = scan_wanted
         later = [t for t in (_CREATE, _XMP_DTD)
                  if t in changed_since and not is_blank_date(snapshot.get(t)) and snapshot.get(t) != wanted]
         if later:
