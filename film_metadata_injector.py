@@ -15,6 +15,7 @@ Architecture:
 import argparse
 import base64
 import contextlib
+import csv
 import datetime
 import hashlib
 import io
@@ -27,10 +28,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, NoReturn, Optional, Sequence, Tuple
 
@@ -78,6 +80,32 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("film_metadata_injector")
+
+
+class _Listener(logging.Handler):
+    """Keeps what this thread logs while it works on one image: the reasons in the report."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self._local = threading.local()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        lines = getattr(self._local, "lines", None)
+        if lines is not None:
+            lines.append((record.levelno, record.getMessage()))
+
+    @contextlib.contextmanager
+    def listen(self):
+        """Yields the list of (level, message) that fills while the block runs."""
+        self._local.lines = lines = []
+        try:
+            yield lines
+        finally:
+            self._local.lines = None
+
+
+_listener = _Listener()
+logger.addHandler(_listener)
 
 if RICH_AVAILABLE:
     console = Console()
@@ -3957,8 +3985,79 @@ def apply_exif_commands(
 
 
 # ---------------------------------------------------------------------------
-# Dry-run and table
+# Report and table
 # ---------------------------------------------------------------------------
+def output_file_problem(path: Path, start: bytes) -> Optional[str]:
+    """
+    Why --report or --log must not write to this file (None if it may): a
+    slip in the command line must not cost an image, a metadata file or any
+    other file. start: a regular expression for how an existing file of
+    this kind starts.
+    """
+    if path.suffix.lower() in SUPPORTED_EXTENSIONS or path.name.lower() in METADATA_FILENAMES or path.is_dir():
+        return f"'{path}' is no file for a report or a log"
+    if not path.parent.is_dir():
+        return f"the folder of '{path}' does not exist"
+    if path.exists() and path.stat().st_size:
+        with open(path, "rb") as f:
+            if not re.match(start, f.read(200)):
+                return f"'{path}' exists and is not one that this tool wrote"
+    return None
+
+
+class Report:
+    """
+    The CSV file of --report: one line per image and change, and one for each
+    image (or folder) that is left as it is, with the reason. UTF-8 with a
+    mark, so that Excel reads it.
+    """
+
+    COLUMNS = ("folder", "file", "tag", "action", "old", "new", "result", "reason")
+
+    def __init__(self, path: Path) -> None:
+        problem = output_file_problem(path, re.escape(",".join(self.COLUMNS).encode("utf-8-sig")))
+        if problem:
+            raise OSError(problem)
+        self._file = open(path, "w", encoding="utf-8-sig", newline="")
+        self._csv = csv.writer(self._file)
+        self._csv.writerow(self.COLUMNS)
+
+    def add(self, folder: Path, name: str, result: str, reason: str = "",
+            commands: Sequence[Tuple[str, str, str, str]] = ()) -> None:
+        for field, old, new, _ in commands:
+            action = {"-=": "remove", "+=": "add"}.get(field[-2:], "delete" if field.endswith("=") else "set")
+            self._csv.writerow((folder, name, _COMMAND_TARGETS.get(field, field), action, old, new, result, reason))
+        if not commands:
+            self._csv.writerow((folder, name, "", "", "", "", result, reason))
+
+    def flush(self) -> None:
+        self._file.flush()
+
+    def close(self) -> None:
+        self._file.close()
+
+
+def _reasons(said: Sequence[Tuple[int, str]], failed: bool) -> str:
+    """What the log said about an image, as one text: the errors if it failed, else its notes and warnings."""
+    return " / ".join(text for level, text in said if (level >= logging.ERROR) == failed)
+
+
+def folder_summary(folder: Path, analyses: Sequence["Analysis"], apply: bool) -> str:
+    """One line on what a run does (or would do) in a folder."""
+    changing = [a for a in analyses if a.commands]
+    tags: Dict[str, int] = {}
+    for a in changing:
+        for tag in dict.fromkeys(_COMMAND_TARGETS[command[0]] for command in a.commands):
+            tags[tag] = tags.get(tag, 0) + 1
+    parts = [f"{len(changing)} of {len(analyses)} image(s) {'to change' if apply else 'would change'} ("
+             + ", ".join(f"{re.sub(r'^(IFD0|ExifIFD):', '', tag)} {n}" for tag, n in tags.items()) + ")"]
+    for status, text in ((ANALYSIS_FAILED, "refused (see above)"), (SKIPPED, "skipped (made by a camera)")):
+        n = sum(a.status == status for a in analyses)
+        if n:
+            parts.append(f"{n} {text}")
+    return f"{folder}: " + ", ".join(parts)
+
+
 def print_dry_run_table(changes: List[Tuple[Path, str, str, str, str]]) -> None:
     """Print a dry-run table (Rich or plain Markdown fallback)."""
     if not changes:
@@ -4055,6 +4154,7 @@ class Analysis(NamedTuple):
     status: str
     commands: List[Tuple[str, str, str, str]]
     snapshot: Dict[str, Any]
+    said: Sequence[Tuple[int, str]] = ()  # what the log says about it: (level, message)
 
 
 def analyse_image(
@@ -4131,6 +4231,25 @@ def analyse_image(
 
 
 
+def name_leftovers(folder: Path) -> None:
+    """
+    Name the temporary files that ExifTool left in a folder when another
+    program's write was interrupted. They are not touched. (This tool's own
+    side files are removed by its next run of the image.)
+    """
+    suffix = "_exiftool_tmp"
+    for file in sorted(folder.glob("*" + suffix)):
+        image = file.name[:-len(suffix)]
+        if image.endswith(WRITE_TMP_SUFFIX):
+            continue
+        if (folder / image).exists():
+            logger.warning(f"'{file}' was left there by an interrupted ExifTool (not by this run). If no program is "
+                           f"writing now and '{image}' opens, it is safe to delete.")
+        else:
+            logger.warning(f"'{file}' was left there by an interrupted ExifTool, and there is no '{image}': it may be "
+                           "the only copy of that image. Do not delete it before you have looked at it.")
+
+
 def process_folder(
     folder: Path,
     metadata: Dict[str, Any],
@@ -4141,13 +4260,17 @@ def process_folder(
     backup_root: Path = DEFAULT_BACKUP_ROOT,
     include_camera_files: bool = False,
     replace_usercomment: bool = False,
+    details: bool = False,
+    report: Optional[Report] = None,
 ) -> Tuple[int, int, int]:
     """
     Process a single film-roll folder.
     Returns (modified, failed, skipped): images that were (or would be)
     modified, images that failed at any stage (read, backup, or apply), and
-    camera photos left alone.
+    camera photos left alone. details: print every change, not only one line
+    for the folder. report: gets every change and every image left as it is.
     """
+    name_leftovers(folder)
     images = get_image_files(folder)
     if not images:
         logger.info(f"No images found in: {folder}")
@@ -4156,6 +4279,8 @@ def process_folder(
     problem = metadata_problem(metadata)
     if problem:
         logger.error(f"Nothing written in {folder}: {problem}.")
+        if report:
+            report.add(folder, "", "folder left out", problem)
         return 0, len(images), 0
 
     timeout = _compute_timeout(images, timeout_override)
@@ -4180,11 +4305,13 @@ def process_folder(
     options = AnalysisOptions(cleanup_xmp_dtd, include_camera_files, timeout, len(images), replace_usercomment)
 
     def analyse(index: int, img_path: Path) -> Analysis:
-        try:
-            return analyse_image(img_path, metadata, index, backup_root, options)
-        except Exception as exc:  # one bad file must not stop the folder
-            logger.error(f"Failed to analyze {img_path}: {exc}")
-            return Analysis(ANALYSIS_FAILED, [], {})
+        with _listener.listen() as said:
+            try:
+                analysis = analyse_image(img_path, metadata, index, backup_root, options)
+            except Exception as exc:  # one bad file must not stop the folder
+                logger.error(f"Failed to analyze {img_path}: {exc}")
+                analysis = Analysis(ANALYSIS_FAILED, [], {})
+        return analysis._replace(said=said)
 
     if workers > 1 and len(images) > 1:
         logger.info(f"Analyzing with {workers} parallel workers...")
@@ -4199,59 +4326,66 @@ def process_folder(
         logger.info(f"{skipped_count} image(s) skipped in {folder} (made by a camera).")
     images_to_apply = {img_path: a for img_path, a in zip(images, analyses) if a.commands}
     all_changes = [(img_path, *command) for img_path, a in images_to_apply.items() for command in a.commands]
+    if report:
+        for img_path, a in zip(images, analyses):
+            if a.status != ANALYSED or not a.commands or not apply:
+                failed = a.status == ANALYSIS_FAILED
+                result = ("refused" if failed else "skipped" if a.status == SKIPPED
+                          else "would change" if a.commands else "no change")
+                report.add(folder, img_path.name, result, _reasons(a.said, failed), a.commands)
+        report.flush()
 
     if not all_changes:
-        logger.info(f"No changes needed in: {folder}")
+        if failed_count:
+            logger.info(f"No image to change in: {folder} ({failed_count} of {len(images)} refused, see above)")
+        else:
+            logger.info(f"No changes needed in: {folder}")
         return 0, failed_count, skipped_count
 
-    print_dry_run_table(all_changes)
+    if details:
+        print_dry_run_table(all_changes)
+    logger.info(folder_summary(folder, analyses, apply))
 
     if not apply:
-        logger.info("Dry-run mode. Use --apply to execute changes.")
         return len(images_to_apply), failed_count, skipped_count
 
     # Phase 2: back up each image's managed tags, write, record what was written.
     # Done per image, so no image is ever written without its own backup.
     logger.info(f"Backups of the managed tags go to: {backup_root}")
-    modified_count = 0
-    if workers > 1 and len(images_to_apply) > 1:
-        logger.info(f"Applying with {workers} parallel workers...")
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = {
-                ex.submit(backup_and_apply, img_path, a.commands, backup_root, timeout, a.snapshot): img_path
-                for img_path, a in images_to_apply.items()
-            }
-            for fut in as_completed(futures):
-                try:
-                    img_path = futures[fut]
-                    result = fut.result()
-                    if result == APPLIED:
-                        modified_count += 1
-                        logger.info(f"Applied: {img_path.name}")
-                    elif result == UNCHANGED:
-                        logger.info(f"Not changed (ExifTool had nothing to change): {img_path.name}")
-                    else:
-                        failed_count += 1
-                except Exception as exc:
-                    img_path = futures[fut]
-                    logger.error(f"Failed to apply {img_path}: {exc}")
-                    failed_count += 1
-    else:
-        for img_path, a in images_to_apply.items():
+
+    def write(img_path: Path) -> str:
+        a = images_to_apply[img_path]
+        with _listener.listen() as said:
             try:
                 result = backup_and_apply(img_path, a.commands, backup_root, timeout, a.snapshot)
-                if result == APPLIED:
-                    modified_count += 1
-                    logger.info(f"Applied: {img_path.name}")
-                elif result == UNCHANGED:
-                    logger.info(f"Not changed (ExifTool had nothing to change): {img_path.name}")
-                else:
-                    failed_count += 1
-            except Exception as exc:
+            except Exception as exc:  # one bad file must not stop the folder
                 logger.error(f"Failed to apply {img_path}: {exc}")
-                failed_count += 1
+                result = FAILED
+        if result == APPLIED:
+            logger.info(f"Applied: {img_path.name}")
+        elif result == UNCHANGED:
+            logger.info(f"Not changed (ExifTool had nothing to change): {img_path.name}")
+        written[img_path] = (result, said)
+        return result
 
-    return modified_count, failed_count, skipped_count
+    written: Dict[Path, Tuple[str, Sequence[Tuple[int, str]]]] = {}
+    try:
+        if workers > 1 and len(images_to_apply) > 1:
+            logger.info(f"Applying with {workers} parallel workers...")
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                results = list(ex.map(write, images_to_apply))
+        else:
+            results = [write(img_path) for img_path in images_to_apply]
+    finally:  # an interrupted run reports what it had done
+        if report:
+            for img_path, a in images_to_apply.items():
+                if img_path in written:
+                    result, said = written[img_path]
+                    report.add(folder, img_path.name,
+                               {APPLIED: "changed", UNCHANGED: "no change"}.get(result, "refused"),
+                               _reasons(said if result == FAILED else a.said, result == FAILED), a.commands)
+            report.flush()
+    return results.count(APPLIED), failed_count + results.count(FAILED), skipped_count
 
 
 # ---------------------------------------------------------------------------
@@ -4362,6 +4496,27 @@ def parse_cli_args() -> argparse.Namespace:
              "Useful for cleaning up files processed by older script versions.",
     )
     parser.add_argument(
+        "--details",
+        action="store_true",
+        help="Print a table of every change of every image. By default one line per folder "
+             "and the images that are refused, with the reason.",
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        metavar="FILE.csv",
+        help="Write one line per image and change to this CSV file (folder, file, tag, action, "
+             "old, new, result, reason), also for the images that are refused or skipped.",
+    )
+    parser.add_argument(
+        "--log",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Also write everything the run says to this file (added at its end).",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Enable debug logging",
@@ -4374,6 +4529,8 @@ def parse_cli_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be >= 1")
+    if args.report and args.restore:
+        parser.error("--report is for the dry run and --apply, not for --restore (use --log)")
     return args
 
 
@@ -4385,6 +4542,17 @@ def main() -> None:
 
     if args.verbose:
         logger.setLevel(logging.DEBUG)
+    if args.log:
+        log_path = Path(_abs(args.log.expanduser()))
+        problem = output_file_problem(log_path, rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \| ")
+        if problem:
+            error_exit(f"--log: {problem}.")
+        try:
+            handler = logging.FileHandler(log_path, encoding="utf-8")
+        except OSError as exc:
+            error_exit(f"--log: {exc}")
+        handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", "%Y-%m-%d %H:%M:%S"))
+        logging.getLogger().addHandler(handler)
 
     # Absolute from here on: every file is then read and written by the same
     # exact path (a relative " x.jpg" would lose its leading space).
@@ -4460,6 +4628,13 @@ def main() -> None:
             sys.exit(1)
         return
 
+    report: Optional[Report] = None
+    if args.report:
+        try:
+            report = Report(Path(_abs(args.report.expanduser())))
+        except OSError as exc:
+            error_exit(f"--report: {exc}")
+
     # Discover folders with metadata
     target_folders = discover_folders(args.path, args.recursive)
     if not target_folders:
@@ -4482,6 +4657,8 @@ def main() -> None:
         except MetadataParseError as exc:
             logger.error(f"Nothing written in {folder}: {meta_file.name}: {exc}.")
             bad_folders.append(folder)
+            if report:
+                report.add(folder, "", "folder left out", f"{meta_file.name}: {exc}")
             continue
         if not any(_text(value).strip() for value in metadata.values()):
             logger.info(f"{meta_file.name} is empty (every field blank): it asks for no change.")
@@ -4491,11 +4668,13 @@ def main() -> None:
             modified, failed, skipped = process_folder(
                 folder, metadata, args.apply, args.workers,
                 args.timeout, args.cleanup_xmp_dtd,
-                backup_root, args.include_camera_files, args.replace_usercomment,
+                backup_root, args.include_camera_files, args.replace_usercomment, args.details, report,
             )
         except Exception as exc:
             logger.exception(f"Unexpected error processing {folder}: {exc}")
             total_failed += 1
+            if report:
+                report.add(folder, "", "folder left out", str(exc))
             continue
         total_modified += modified
         total_failed += failed
@@ -4503,6 +4682,12 @@ def main() -> None:
 
     action = "applied" if args.apply else "detected (dry-run)"
     logger.info(f"Total images {action}: {total_modified}")
+    if report:
+        report.close()
+        logger.info(f"Report: {args.report}")
+    if not args.apply:
+        logger.info("Dry-run mode: nothing was written. Use --apply to execute changes. It can still refuse an image, "
+                    "if ExifTool finds something in it that shows only when it writes.")
     if total_skipped:
         logger.warning(f"Total images skipped (made by a camera): {total_skipped}")
     if total_failed:

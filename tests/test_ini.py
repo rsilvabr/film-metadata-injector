@@ -10,14 +10,13 @@ Run:  python -m unittest discover -s tests -v
 
 import csv
 import importlib.util
+import json
 import os
-import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -183,6 +182,149 @@ class TestMetadataFile(IniCase):
     def test_the_example_files_are_valid(self) -> None:
         for path in sorted((Path(fmi.__file__).parent / "examples").glob("*.ini")):
             self.assertTrue(set(fmi.parse_ini(path)) <= set(fmi.INI_KEYS), path.name)
+
+
+class TestOutput(IniCase):
+    """What a run prints, and --details, --report and --log (M13, M15)."""
+
+    def rolls(self) -> Path:
+        root = self.tmp / "rolls"
+        shapes.build(root / "a" / "1.jpg", exif=exif_dates(shapes.OLD, shapes.SCANNED))
+        shapes.build(root / "a" / "2.jpg", exif=exif_dates("yesterday at 15h"))
+        shapes.build(root / "a" / "3.jpg", exif=sorted(exif_dates(shapes.OLD) + shapes.CAMERA))
+        shapes.build(root / "a" / "4.jpg", exif=[(0x9286, 7, b"ASCII\0\0\0Bought at the market")])
+        shapes.build(root / "b" / "1.jpg", exif=exif_dates())
+        (root / "a" / "film-metadata.ini").write_text(
+            "camera_make=Olympus\nfilm=Fuji \u696d\u52d9\u7528400\ndate=2023-03-01\n", encoding="utf-8")
+        (root / "b" / "film-metadata.ini").write_text("rol=1\n", encoding="utf-8")
+        return root
+
+    def rows(self, path: Path) -> List[Dict[str, str]]:
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            return list(csv.DictReader(f))
+
+    def test_one_line_per_folder(self) -> None:
+        root = self.rolls()
+        result = self.run_injector(str(root), "--recursive")
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, out)
+        line = next(line for line in out.splitlines() if "would change (" in line)
+        for text in (str(root / "a"), "2 of 4 image(s) would change (", "Make 2", "DateTimeOriginal 2", "IPTC:Keywords 2",
+                     "UserComment 1", "1 refused (see above)", "1 skipped (made by a camera)"):
+            self.assertIn(text, line)
+        self.assertNotIn("Detected changes", out)
+        self.assertIn("Dry-run mode: nothing was written.", out)
+        self.assertIn("Detected changes", self.run_injector(str(root), "--recursive", "--details").stdout)
+
+    def test_report(self) -> None:
+        root = self.rolls()
+        images = {p: p.read_bytes() for p in root.rglob("*.jpg")}
+        path = self.tmp / "report.csv"
+        self.run_injector(str(root), "--recursive", "--report", str(path))
+        self.assertEqual({p: p.read_bytes() for p in root.rglob("*.jpg")}, images)
+        rows = self.rows(path)
+        got = {(Path(r["folder"]).name, r["file"], r["result"]) for r in rows}
+        self.assertEqual(got, {("a", "1.jpg", "would change"), ("a", "2.jpg", "refused"), ("a", "3.jpg", "skipped"),
+                               ("a", "4.jpg", "would change"), ("b", "", "folder left out")})
+        reason = {(Path(r["folder"]).name, r["file"]): r["reason"] for r in rows}
+        for key, text in ((("a", "1.jpg"), "only in the backup"), (("a", "2.jpg"), "neither a date nor blank"),
+                          (("a", "3.jpg"), "made by a camera"), (("a", "4.jpg"), "is not from this tool"),
+                          (("b", ""), "no such key: 'rol'")):
+            self.assertIn(text, reason[key])
+        self.assertIn({"folder": str(root / "a"), "file": "1.jpg", "tag": "ExifIFD:DateTimeOriginal", "action": "set",
+                       "old": shapes.OLD, "new": shapes.V, "result": "would change", "reason": reason["a", "1.jpg"]}, rows)
+        self.assertIn(("IPTC:Keywords", "add", shapes.FUJI), {(r["tag"], r["action"], r["new"]) for r in rows})
+
+        # The same file again, by the run that writes; what it says is what was done.
+        planned = {(r["file"], r["tag"], r["action"], r["old"], r["new"]) for r in rows}
+        for workers in ("1", "4"):
+            self.run_injector(str(root), "--recursive", "--apply", "--workers", workers, "--report", str(path))
+            rows = self.rows(path)
+            if workers == "1":
+                self.assertEqual({(r["file"], r["tag"], r["action"], r["old"], r["new"]) for r in rows}, planned)
+                self.assertEqual({r["result"] for r in rows if r["file"] == "1.jpg"}, {"changed"})
+            else:
+                self.assertEqual({r["file"]: r["result"] for r in rows},
+                                 {"1.jpg": "no change", "2.jpg": "refused", "3.jpg": "skipped", "4.jpg": "no change",
+                                  "": "folder left out"})
+
+    def test_a_refusal_at_the_write_is_in_the_report(self) -> None:
+        img = self.roll(exif=exif_dates())
+        report = fmi.Report(self.tmp / "r.csv")
+        real = fmi.run_exiftool_with_args_file
+
+        def cut(args: Any, timeout: int = 60) -> Any:
+            result = real(args, timeout=timeout)
+            if "-o" in args:
+                result.stderr = "Warning: something was cut\n"
+            return result
+
+        with mock.patch.object(fmi, "run_exiftool_with_args_file", cut), mock.patch("sys.stdout"):
+            counts = fmi.process_folder(img.parent, {"film": "x"}, True, backup_root=self.backups, report=report)
+        report.close()
+        self.assertEqual(counts, (0, 1, 0))
+        for row in self.rows(self.tmp / "r.csv"):
+            self.assertEqual(row["result"], "refused")
+            self.assertIn("something was cut", row["reason"])
+
+    def test_report_and_log_never_take_another_file(self) -> None:
+        root = self.rolls()
+        other = self.tmp / "other.csv"
+        other.write_text("folder,mine\n", encoding="utf-8")
+        for option, target in (("--report", root / "a" / "1.jpg"), ("--report", root / "b" / "film-metadata.ini"),
+                               ("--report", other), ("--log", other), ("--log", root / "a" / "1.jpg"),
+                               ("--report", self.tmp / "none" / "r.csv"), ("--log", root)):
+            before = target.read_bytes() if target.is_file() else None
+            result = self.run_injector(str(root), option, str(target))
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(f"{option}: ", result.stderr)
+            self.assertEqual(target.read_bytes() if target.is_file() else None, before)
+        self.assertEqual(self.run_injector(str(root), "--restore", "--report", str(self.tmp / "r.csv")).returncode, 2)
+
+    def test_log(self) -> None:
+        root, log = self.rolls(), self.tmp / "run.log"
+        for _ in range(2):
+            self.run_injector(str(root), "--recursive", "--log", str(log))
+        text = log.read_text(encoding="utf-8")
+        self.assertEqual(text.count("Nothing written in"), 2, "added at the end")
+        self.assertRegex(text, r"\A\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \| INFO \| ")
+
+    def test_files_another_exiftool_left(self) -> None:
+        img = self.roll(exif=exif_dates())
+        for name in ("a.jpg_exiftool_tmp", "gone.jpg_exiftool_tmp"):
+            (img.parent / name).write_bytes(b"x")
+        out = self.apply(img.parent, "film=x\n")
+        self.assertRegex(out, r"a\.jpg_exiftool_tmp' was left there .*safe to delete")
+        self.assertRegex(out, r"gone\.jpg_exiftool_tmp' was left there .*may be the only copy")
+        self.assertEqual(len(list(img.parent.glob("*_exiftool_tmp"))), 2)
+
+
+@unittest.skipUnless(importlib.util.find_spec("rich"), "rich not installed")
+class TestMetadataMenu(IniCase):  # M18
+    def test_every_value_reads_back(self) -> None:
+        import film_metadata_menu as menu
+        for value in ("trip", "a ; b", '"Summer"', '"Summer" trip', "'60s lens' test", "x 'y' ; \"z\"", "'a' ; b", "#3", ";x"):
+            with self.subTest(value):
+                line = menu.ini_line("notes", value)
+                wanted = value if "\"z\"" not in value else "x 'y' ; 'z'"  # both quotes and a semicolon
+                self.assertEqual(fmi.ini_value(line.partition("=")[2]), wanted)
+
+    def test_settings_of_an_older_menu(self) -> None:
+        """Threshold and dedup mode are gone from the menu; an old settings file with them still loads."""
+        import film_metadata_menu as menu
+        path = self.tmp / menu.CONFIG_NAME
+        old = {"default_workers": 3, "default_threshold": "2015-01-01", "default_dedup": "normalize",
+               "last_threshold": "2015-01-01", "last_dedup": "preserve", "last_path": "x",
+               "presets": {"p": {"last_path": "y", "last_dedup": "normalize"}}}
+        path.write_text(json.dumps(old), encoding="utf-8")
+        with mock.patch.object(menu.ConfigManager, "_get_config_path", lambda self: path):
+            cfg = menu.ConfigManager()
+            self.assertEqual((cfg.config.default_workers, cfg.config.last_path), (3, "x"))
+            cfg.apply_session(cfg.config.presets["p"])
+            self.assertEqual(cfg.config.last_path, "y")
+        self.assertEqual(menu.MenuConfig().default_workers, 2)
+        args = menu.build_args({"path": "y", "workers": 2, "threshold": "2015-01-01", "dedup": "preserve"}, True)
+        self.assertEqual(args, ["y", "--apply", "--workers", "2"])
 
 
 if __name__ == "__main__":
