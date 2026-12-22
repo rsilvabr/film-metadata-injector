@@ -65,8 +65,8 @@ CAMERA = [(0x829A, 5, struct.pack("<II", 1, 50)), (0x829D, 5, struct.pack("<II",
 SILVERFAST_NOTE = (0x927C, 7, b"LSI1\0\x0f\xc0\x02\0\x01\0\0\0\x08\xc0\x09\0\x01" + bytes(range(112)))
 
 
-def exif_app1(ifd0: List[Entry], exif: List[Entry]) -> bytes:
-    """A JPEG's EXIF segment: IFD0 with these entries and an ExifIFD with those."""
+def exif_app1(ifd0: List[Entry], exif: Optional[List[Entry]]) -> bytes:
+    """A JPEG's EXIF segment: IFD0 with these entries and an ExifIFD with those (None: no ExifIFD)."""
     out = bytearray(b"II*\0" + struct.pack("<I", 8))
 
     def ifd(entries: List[Tuple[int, int, int, bytes]]) -> None:
@@ -86,6 +86,9 @@ def exif_app1(ifd0: List[Entry], exif: List[Entry]) -> bytes:
         return [(tag, typ, len(raw) // {3: 2, 4: 4, 5: 8}.get(typ, 1), raw) for tag, typ, raw in sorted(entries)]
 
     first = counted(ifd0)
+    if exif is None:
+        ifd(first)
+        return b"Exif\0\0" + bytes(out)
     size = 2 + 12 * (len(first) + 1) + 4 + sum(len(r) + len(r) % 2 for *_, r in first if len(r) > 4)
     ifd([*first, (0x8769, 4, 1, struct.pack("<I", 8 + size))])
     assert len(out) == 8 + size
@@ -153,14 +156,15 @@ CURRENT = b"current"
 
 def build(path: Path, exif: Optional[List[Entry]] = None, xmp: Optional[bytes] = None,
           iptc: Optional[bytes] = None, make: Union[bool, str] = True, pages: int = 1, digest: Optional[bytes] = None,
-          copy: bool = False, endian: str = "<") -> Path:
+          copy: bool = False, endian: str = "<", ifd0_only: bool = False) -> Path:
     """
     One small image, a JPEG or a TIFF by its extension, with these blocks
     (exif None: no EXIF block). pages: 1, or 3 (main image, reduced copy,
     mask) as SilverFast writes them; TIFF only. digest: an IPTCDigest in the
     Photoshop block (CURRENT: the MD5 of iptc). copy: a TIFF's IPTC block
     again in its Photoshop block, as Photoshop writes it. endian: "<" or ">"
-    (TIFF only; then give no SHORT or LONG entries).
+    (TIFF only; then give no SHORT or LONG entries). ifd0_only: a JPEG's EXIF
+    segment without an ExifIFD.
     """
     if digest == CURRENT:
         digest = hashlib.md5(iptc or b"").digest()
@@ -171,7 +175,9 @@ def build(path: Path, exif: Optional[List[Entry]] = None, xmp: Optional[bytes] =
     ifd0 = [text_entry(0x010F, make)] if isinstance(make, str) else [MAKE_EPSON] if make else []
     if path.suffix.lower() in (".jpg", ".jpeg"):
         segments = []
-        if exif is not None:
+        if ifd0_only:
+            segments.append((0xE1, exif_app1([*ifd0, (0x0213, 3, b"\2\0")], None)))
+        elif exif is not None:
             segments.append((0xE1, exif_app1(ifd0, exif)))
         if xmp is not None:
             segments.append((0xE1, XMP_SIG + xmp))
@@ -222,6 +228,10 @@ ROWS: Dict[str, Row] = {
     # --- containers (C5 is every date row in "tiff3")
     "C1_C3_C5_with_exif": Row({"exif": exif_dates(created=SCANNED)}, **_follows(create=SCANNED)),
     "C2_C4_no_exif_block": Row({"exif": None, "make": False}, **_follows(create=None, dtd=None)),
+    # An EXIF block without an ExifIFD (a TIFF always is one): ExifTool invents the same tags in the new directory.
+    "C2_exif_block_without_exififd": Row({"exif": None, "ifd0_only": True}, **_follows(create=None, dtd=None),
+                                         containers=("jpeg",)),
+    "C2_exififd_without_entries": Row({"exif": []}, **_follows(create=None, dtd=None)),
     # --- dates
     "D0_absent": Row({"exif": [(0xA001, 3, struct.pack("<H", 1))]}, **_follows(create=None, dtd=None)),
     "D1_frontier_blank": Row({"exif": exif_dates(FRONTIER_BLANK, SCANNED)}, **_follows(create=SCANNED, dtd=None)),

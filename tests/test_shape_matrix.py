@@ -37,10 +37,8 @@ MANAGED = {
     "IPTC:CodedCharacterSet", shapes.IPTC_DATE, "Photoshop:IPTCDigest",
 }
 MANAGED |= {t.replace("IPTC:", "IPTC2:") for t in MANAGED}  # a TIFF's copy of its IPTC block
-CREATED_WITH_A_BLOCK = {
-    "ExifIFD:ExifVersion", "ExifIFD:ComponentsConfiguration", "ExifIFD:ColorSpace", "IFD0:YCbCrPositioning",
-    "IFD0:XResolution", "IFD0:YResolution", "IFD0:ResolutionUnit",
-}
+# The resolution comes from the JFIF header. What ExifTool invents (ExifVersion, ColorSpace...) is kept out (round 5).
+CREATED_WITH_A_BLOCK = {"IFD0:XResolution", "IFD0:YResolution", "IFD0:ResolutionUnit"}
 
 
 class MatrixCase(RestoreTestCase):

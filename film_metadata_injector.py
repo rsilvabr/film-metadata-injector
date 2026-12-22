@@ -1901,6 +1901,33 @@ def layout_problem(kind: str, blocks: List[Tuple[str, str]]) -> Optional[str]:
     return None
 
 
+def invented_tag_args(
+    img_path: Path, layout: Tuple[str, List[Tuple[str, str]]], commands: List[Tuple[str, str, str, str]]
+) -> List[str]:
+    """
+    The arguments that keep out what ExifTool invents when it creates the
+    ExifIFD (or a JPEG's whole EXIF block): "ExifVersion 0232",
+    "ColorSpace Uncalibrated", "ComponentsConfiguration Y Cb Cr" (false for a
+    TIFF), "YCbCrPositioning". Only where the file has no such directory, so
+    no tag of the file itself is ever deleted. (The resolution that ExifTool
+    also writes into a new block of a JPEG comes from its JFIF header.)
+    """
+    if all(field.startswith(("-IPTC:", "-XMP", "-Photoshop:")) for field, _, _, _ in commands):
+        return []
+    kind, blocks = layout
+    try:
+        with _exif_source(img_path) as source:
+            directories = set() if source is None else {where for where, _ in tiff_entries(source)}
+    except (LayoutError, struct.error):  # a value too large to read: what the layout tells must do
+        directories = {name for where, block in blocks if block == "EXIF" for name in ("IFD0", "IFD0.Exif")}
+    out: List[str] = []
+    if "IFD0.Exif" not in directories:
+        out += ["-ExifIFD:ExifVersion=", "-ExifIFD:ColorSpace=", "-ExifIFD:ComponentsConfiguration="]
+    if kind == "jpeg" and "IFD0" not in directories:
+        out.append("-IFD0:YCbCrPositioning=")
+    return out
+
+
 def layout_change_problem(
     kind: str, before: List[Tuple[str, str]], after: List[Tuple[str, str]]
 ) -> Optional[str]:
@@ -2906,7 +2933,8 @@ def _backup_and_apply_locked(
         _drop_entry(record, entry, bpath, old_version)
         return UNCHANGED
     result = apply_exif_commands(img_path, commands, timeout, out_path=tmp, new_digest=refresh,
-                                 make=intended.get("IFD0:Make", before.get("IFD0:Make")))
+                                 make=intended.get("IFD0:Make", before.get("IFD0:Make")),
+                                 leave_out=invented_tag_args(img_path, (kind, layout_before), commands))
     ok = bool(result)
     minor, warnings = exiftool_warnings(getattr(result, "stderr", None) or "")
     for line in minor:
@@ -3943,13 +3971,14 @@ def apply_exif_commands(
     out_path: Optional[Path] = None,
     new_digest: bool = False,
     make: Any = None,
+    leave_out: Sequence[str] = (),
 ) -> Optional[subprocess.CompletedProcess]:
     """
     Apply ExifTool commands to an image. Returns ExifTool's result (with its
     stderr: see exiftool_warnings), or None if it failed. With out_path,
     ExifTool writes the new version there and the image is not touched
     (backup_and_apply checks it before it replaces the image). new_digest,
-    make: see write_side_file.
+    make: see write_side_file. leave_out: see invented_tag_args.
     """
     if not commands:
         return subprocess.CompletedProcess([], 0, "", "")
@@ -3976,6 +4005,7 @@ def apply_exif_commands(
         # (`-TAG= value`): this space is the one it drops, so a value that
         # starts with spaces keeps all of them.
         args.append(f"{tag}{op} {new_val}")
+    args += leave_out
     args.append(_abs(image_path))
 
     try:
