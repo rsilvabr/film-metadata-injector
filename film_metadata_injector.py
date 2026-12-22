@@ -2103,6 +2103,55 @@ def layout_problem(kind: str, blocks: List[Tuple[str, str]]) -> Optional[str]:
     return None
 
 
+# Takes the EXIF blocks off the later pages of a TIFF and leaves page 1's as it is, if all of them are equal.
+_ONE_EXIF_ARGS = ["-ExifIFD:all=", "-tagsfromfile", "@", "-ExifIFD:all", "-MakerNotes"]
+
+
+def repeated_exif_text(path: Path, blocks: List[Tuple[str, str]], timeout: int = 60) -> str:
+    """
+    What to do about a TIFF with an EXIF block on more than one page (""
+    for any other file). jxl-photo gave every page the EXIF of page 1 when it
+    decoded a multi-page JXL of its older versions. Only if the blocks are
+    equal byte for byte, nothing else would stop the file, and ExifTool
+    gives this very block back unchanged (tried with a tiny TIFF in the temp
+    folder), the ExifTool line that takes the copies off is named.
+    """
+    pages = [where for where, block in blocks if block == "EXIF"]
+    if len(pages) < 2 or any("." in where for where in pages):
+        return ""
+    try:
+        with open(path, "rb") as f:
+            endian = "<" if f.read(2) == b"II" else ">"
+            tags = {key: (typ, count, b"" if key[1] in _SUB_IFDS else value)
+                    for key, (typ, count, value) in tiff_entries(f).items()}
+    except (LayoutError, struct.error, OSError):
+        return ""
+    exif = [{key: value for key, value in tags.items() if key[0].startswith(f"{page}.Exif")} for page in pages]
+    first = {(where.partition(".")[2], tag): value for (where, tag), value in exif[0].items()}
+    if any({(where.partition(".")[2], tag): value for (where, tag), value in block.items()} != first for block in exif):
+        return ". The blocks are not the same, so no program can tell which one is right"
+    text = ". The blocks are equal (older versions of jxl-photo gave every page the one of page 1)"
+    if pages[0] != "IFD0" or layout_problem("tiff", [b for b in blocks if b[1] != "EXIF" or b[0] == "IFD0"]):
+        return text
+    file = Path(tempfile.mkdtemp(prefix="fmi-exif-")) / "exif.tif"
+    try:
+        file.write_bytes(_tiny_tiff(tags.get(("IFD0", 271), (2, 0, b""))[2].decode("utf-8", "replace").strip("\0"),
+                                    [(tag, typ, value) for (_, tag), (typ, _, value) in first.items()], endian))
+        run_exiftool_with_args_file(["-q", "-P", "-overwrite_original", *_ONE_EXIF_ARGS, str(file)], timeout=timeout)
+        with open(file, "rb") as f:
+            again = {key: value for key, value in tiff_entries(f).items() if key[0] != "IFD0"}
+    except (LayoutError, struct.error, KeyError, OSError, subprocess.SubprocessError):
+        return text
+    finally:
+        shutil.rmtree(file.parent, ignore_errors=True)
+    if again != {(f"IFD0.{where}", tag): value for (where, tag), value in first.items()}:
+        return text
+    return (text + ", so the further ones can go. This line writes a copy without them, NEW.tif, and leaves the file as "
+            "it is; look at the copy before you use it in place of the file: exiftool -P -o NEW.tif "
+            + " ".join('"@"' if arg == "@" else arg for arg in _ONE_EXIF_ARGS)  # PowerShell takes no bare @
+            + f' "{path.name}" (in its folder)')
+
+
 def invented_tag_args(
     img_path: Path, layout: Tuple[str, List[Tuple[str, str]]], commands: List[Tuple[str, str, str, str]]
 ) -> List[str]:
@@ -2361,7 +2410,7 @@ def read_tag_snapshot(
         if problem:
             logger.error(
                 f"'{image_path}': {problem}; its tags cannot be backed up and put back exactly, "
-                "so it is not changed."
+                f"so it is not changed{repeated_exif_text(Path(image_path), layout[1] if layout else [], timeout)}."
             )
             return None
     args = ["-j", "-a", "-G1:4", "-n", "-b", "-api", "StructFormat=JSONQ"]

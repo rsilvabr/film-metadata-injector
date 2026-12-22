@@ -13,6 +13,7 @@ Run:  python -m unittest discover -s tests -v
 import json
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -289,15 +290,63 @@ class TestOtherStates(MatrixCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows read-only attribute")
     def test_C10_read_only_file(self) -> None:
+        """Named by the dry run, the apply and the restore, with the reason; nothing to change is no failure."""
         img = self.roll()
-        raw = img.read_bytes()
         os.chmod(img, 0o444)
         try:
-            result = self.inject(img.parent)
+            self.refuse(img.parent, img, "it is marked read-only")
+            os.chmod(img, 0o666)
+            self.assertEqual(self.inject(img.parent).returncode, 0)
+            raw = img.read_bytes()
+            os.chmod(img, 0o444)
+            self.no_change(img.parent, img, "read-only, and nothing to change")
+            result = self.restore(img.parent)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("it is marked read-only", result.stdout + result.stderr)
+            self.assertEqual(img.read_bytes(), raw)
         finally:
             os.chmod(img, 0o666)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+
+    @unittest.skipUnless(HAS_TIFFFILE, "tifffile not installed")
+    def test_C6_equal_exif_on_every_page(self) -> None:
+        """What jxl-photo made of its older multi-page masters: the message names the ExifTool line that cures a copy."""
+        exif = sorted([(0x9000, 7, b"0232"), (0x9101, 7, b"\1\2\3\0"), (0xA000, 7, b"0100"), (0xA001, 3, b"\xff\xff"),
+                       *shapes.exif_dates(shapes.OLD, shapes.SCANNED), shapes.SILVERFAST_NOTE])
+        other = sorted([*exif[1:], (0x9000, 7, b"0231")])
+        cases = {  # pages -> what the message says, and whether it names the line
+            "equal": ([{"exif": exif, "ifd": [shapes.text_entry(0x010F, "EPSON")]}, {"exif": exif}, {"exif": exif}],
+                      "The blocks are equal", True),
+            "not equal": ([{"exif": exif}, {"exif": exif}, {"exif": other}], "The blocks are not the same", False),
+            "a tag that ExifTool would not copy": ([{"exif": [*exif, (0xF123, 2, b"x\0")]}] * 2, "The blocks are equal", False),
+            "another reason to refuse": ([{"exif": exif}, {"exif": exif, "xmp": shapes.xmp_packet("two")}],
+                                         "The blocks are equal", False),
+        }
+        for name, (pages, says, line) in cases.items():
+            with self.subTest(name):
+                folder = self.tmp / name
+                folder.mkdir()
+                img = folder / "a b.tif"
+                shapes.tiff_with_blocks(img, pages)
+                (folder / "film-metadata.ini").write_text(shapes.INI, encoding="utf-8")
+                self.refuse(folder, img, f"EXIF block on {len(pages)} pages")
+                output = self.dry_run(folder).stderr
+                self.assertIn(says, output)
+                self.assertEqual("exiftool -P" in output, line, output)
+        folder, img = self.tmp / "equal", self.tmp / "equal" / "a b.tif"
+        output = self.dry_run(folder).stderr
+        args = shlex.split(output[output.index("exiftool -P"):output.index(" (in its folder)")])
+        raw = img.read_bytes()
+        subprocess.run(args, cwd=folder, stdin=subprocess.DEVNULL, capture_output=True, check=True)
         self.assertEqual(img.read_bytes(), raw)
+        new = folder / "NEW.tif"
+        with open(img, "rb") as f, open(new, "rb") as g:
+            old_tags, new_tags = fmi.tiff_entries(f), fmi.tiff_entries(g)
+        first = {key: value for key, value in old_tags.items() if key[0] == "IFD0.Exif"}
+        self.assertEqual({key: value for key, value in new_tags.items() if ".Exif" in key[0]}, first)
+        self.assertEqual(read_tiff_pages(new), read_tiff_pages(img))
+        img.unlink()
+        self.backups = self.tmp / "backups of the new file"
+        self.walk(new, shapes.Row({"exif": exif}, {shapes.DTO: shapes.V}, {shapes.DTO: shapes.V2}))
 
     def test_P1_hostile_names(self) -> None:
         folder = "190815_Film_\u4f0a\u8c46\u6cbc [FINAL] 50%d #3 $5 @home " + "o" * 60
