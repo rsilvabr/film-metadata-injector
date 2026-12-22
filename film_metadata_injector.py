@@ -223,7 +223,7 @@ LEGACY_SIDE_EFFECTS: Dict[str, str] = {
 # Accepts YAML (YYYY-MM-DD) and EXIF formats with optional time/subsec/timezone
 DATE_PATTERN = re.compile(
     r"^\d{4}[-:]\d{2}[-:]\d{2}"
-    r"(?:[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:?\d{2})?)?$"
+    r"(?:[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:?\d{2})?)?$", re.ASCII
 )
 
 
@@ -448,81 +448,180 @@ def check_exiftool() -> None:
 
 
 class MetadataParseError(Exception):
-    """Raised when a metadata file cannot be parsed."""
+    """A metadata file cannot be used: nothing is written in its folder."""
     pass
 
 
+class Key(NamedTuple):
+    """One key of the metadata file: what its value must be."""
+
+    kind: str = "text"  # "text", "date", "iso" or "precision"
+    limit: int = 0  # the most bytes (UTF-8) its IPTC field holds; 0: it goes into none
+    no_bar: bool = False  # no "|", which separates the fields of the UserComment
+
+
+# The longest IPTC keyword ExifTool writes without -m.
+IPTC_KEYWORD_LIMIT = 64
+
+# Every key a metadata file may have. A key that is not here is a typo.
+INI_KEYS: Dict[str, Key] = {
+    "camera_make": Key(),
+    "camera_model": Key(),
+    "film": Key(limit=IPTC_KEYWORD_LIMIT, no_bar=True),
+    "iso": Key("iso"),
+    "date": Key("date"),
+    "date_precision": Key("precision"),
+    "lens": Key(),
+    "dev": Key(no_bar=True),
+    "scan_date": Key("date"),
+    "notes": Key(),
+}
+DATE_PRECISIONS = ("roll", "exact", "unknown")
+
+
+def iso_value(raw: Any) -> Optional[int]:
+    """The ISO of a metadata file, None if it is blank. ValueError (saying why) if EXIF:ISO cannot hold it."""
+    text = _text(raw).strip()
+    if not text:
+        return None
+    if not re.match(r"^\d+(\.0*)?$", text, re.ASCII):
+        raise ValueError(f"iso is not a whole number ({text!r})")
+    value = int(text.partition(".")[0])
+    if not 1 <= value <= 65535:
+        raise ValueError(f"iso must be from 1 to 65535 ({text!r})")
+    return value
+
+
+def metadata_problem(metadata: Dict[str, Any]) -> Optional[str]:
+    """
+    Why this metadata file must not be applied to its folder (None if it
+    may), every reason at once. A value that cannot be written stops the
+    whole folder: a roll written in part would only be written a second time
+    once the file is right.
+    """
+    problems: List[str] = []
+    unknown = [str(key) for key in metadata if key not in INI_KEYS]
+    if unknown:
+        problems.append(f"it has no such key: {', '.join(repr(k) for k in unknown)} (the keys are {', '.join(INI_KEYS)})")
+    for name, key in INI_KEYS.items():
+        raw = metadata.get(name)
+        if isinstance(raw, (list, dict, tuple, set)):
+            problems.append(f"{name} must be one value, not a list")
+            continue
+        text = _text(raw)
+        if not text.strip():
+            continue
+        if any(unicodedata.category(ch) == "Cc" and ch != "\t" for ch in text):
+            problems.append(f"{name} has a control character ({text!r})")
+        size = len(text.encode("utf-8", "replace"))
+        if key.limit and size > key.limit:
+            problems.append(f"{name} is {size} bytes long ({text!r}); its IPTC field holds {key.limit} "
+                            "(a Japanese character takes 3)")
+        if key.no_bar and "|" in text:
+            problems.append(f"{name} has a '|' ({text!r}), which separates the fields of the UserComment")
+        if key.kind == "date" and parse_date(str(raw)) is None:
+            problems.append(f"{name} is not a date ({text!r}); write it as 2023-05-15, or 2023-05-15 14:30:00")
+        elif key.kind == "precision" and text.strip().lower() not in DATE_PRECISIONS:
+            problems.append(f"{name} must be {', '.join(DATE_PRECISIONS[:-1])} or {DATE_PRECISIONS[-1]} ({text!r})")
+        elif key.kind == "iso":
+            try:
+                iso_value(raw)
+            except ValueError as exc:
+                problems.append(str(exc))
+    if _text(metadata.get("camera_model")).strip() and not _text(metadata.get("camera_make")).strip():
+        problems.append("camera_model without camera_make: the scanner's Make would stay next to the camera's Model")
+    return "; ".join(problems) or None
+
+
+def validate_metadata(pairs: List[Tuple[Any, Any]]) -> Dict[str, Any]:
+    """
+    The keys (letter case does not matter) and values of a metadata file as a
+    dictionary. Raises MetadataParseError if the file must not be applied.
+    """
+    data: Dict[str, Any] = {}
+    for key, value in pairs:
+        name = str(key).strip().lower()
+        if name in data:
+            raise MetadataParseError(f"{name} is in it twice")
+        data[name] = value
+    problem = metadata_problem(data)
+    if problem:
+        raise MetadataParseError(problem)
+    return data
+
+
+def _read_metadata_text(path: Path) -> str:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise MetadataParseError(f"it cannot be read ({exc})")
+    where = "it looks like UTF-16"
+    if raw[:2] not in (b"\xff\xfe", b"\xfe\xff") and b"\0" not in raw:
+        try:
+            return raw.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            where = f"line {raw[:exc.start].count(10) + 1}"
+    raise MetadataParseError(f"it is not UTF-8 text ({where}); save it as UTF-8 (Notepad: Save as, Encoding: UTF-8)")
+
+
+def read_metadata(path: Path) -> Dict[str, Any]:
+    """The metadata file of a folder, .ini or .yaml. Raises MetadataParseError if it cannot be used."""
+    return parse_yaml(path) if path.suffix.lower() in (".yaml", ".yml") else parse_ini(path)
+
+
 def parse_yaml(path: Path) -> Dict[str, Any]:
-    """Read a YAML file and return a dictionary."""
+    """Read a YAML metadata file (see validate_metadata)."""
     if not YAML_AVAILABLE:
-        raise MetadataParseError("PyYAML is not installed. Install it with: pip install pyyaml")
+        raise MetadataParseError("PyYAML is not installed. Install it with: pip install pyyaml (or use an .ini file)")
+
+    # Every plain value but a date is taken as it is written: YES stays YES,
+    # 0050 and 1.50 are not numbers to be written another way.
+    class _AsWrittenLoader(yaml.SafeLoader):
+        pass
+
+    for kind in ("bool", "int", "float"):
+        _AsWrittenLoader.add_constructor(f"tag:yaml.org,2002:{kind}", lambda loader, node: node.value)
+
+    text = _read_metadata_text(path)
     try:
-        # Keep scalar booleans (YES/NO/ON/OFF/TRUE/FALSE) as strings.
-        class _StringBoolSafeLoader(yaml.SafeLoader):
-            pass
-
-        def _bool_as_string(loader, node):
-            return node.value
-
-        _StringBoolSafeLoader.add_constructor(
-            "tag:yaml.org,2002:bool", _bool_as_string
-        )
-
-        with open(path, "r", encoding="utf-8") as f:
-            data = yaml.load(f, Loader=_StringBoolSafeLoader)
-        if data is None:
-            return {}
-        if not isinstance(data, dict):
-            raise MetadataParseError(f"Invalid YAML file (not a dict): {path}")
-        return data
-    except yaml.YAMLError as exc:
-        raise MetadataParseError(f"Error reading YAML '{path}': {exc}")
-    except OSError as exc:
-        raise MetadataParseError(f"I/O error reading '{path}': {exc}")
+        data = yaml.load(text, Loader=_AsWrittenLoader)
+    except (yaml.YAMLError, ValueError) as exc:  # ValueError: a date such as 2023-02-30
+        raise MetadataParseError(f"it is not valid YAML ({exc})")
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise MetadataParseError("it is not a list of `key: value` lines")
+    return validate_metadata(list(data.items()))
 
 
-def parse_ini(path: Path) -> Dict[str, str]:
+def ini_value(text: str) -> str:
     """
-    Read a simple INI file (key=value, no sections) and return a dictionary.
-
-    A quoted value is taken literally up to its closing quote, so a note such as
-    notes="roll #3 ; half frame" keeps its semicolon. Unquoted values still get
-    the classic " ;" inline-comment treatment.
+    The value after the "=" of an INI line. In quotes it is taken as it is,
+    so notes="roll #3 ; half frame" keeps its semicolon; the quotes count
+    only if nothing but a comment (";...") follows the closing one. Else a
+    " ;" starts a comment. " #" does not: film notes use it ("roll #3").
     """
-    data: Dict[str, str] = {}
-    try:
-        with open(path, "r", encoding="utf-8-sig") as f:
-            for line_no, line in enumerate(f, start=1):
-                # A semicolon or hash at the very beginning is a comment line.
-                stripped = line.strip()
-                if not stripped or stripped.startswith("#") or stripped.startswith(";"):
-                    continue
-                if "=" not in stripped:
-                    logger.warning(
-                        f"Line {line_no} skipped in '{path}' (no '='): {line.strip()}"
-                    )
-                    continue
-                key, value = stripped.split("=", 1)
-                key = key.strip()
-                value = value.strip()
+    value = text.strip()
+    if value[:1] in ('"', "'"):
+        closing = value.find(value[0], 1)
+        if closing > 0 and re.match(r"^\s*(;.*)?$", value[closing + 1:]):
+            return value[1:closing]
+    return value.split(" ;", 1)[0].rstrip()
 
-                quote = value[0] if value[:1] in ('"', "'") else ""
-                closing = value.find(quote, 1) if quote else -1
-                if closing > 0:
-                    # Quoted: the value ends at the closing quote; anything after
-                    # it (typically a comment) is discarded without touching the
-                    # quoted text itself.
-                    value = value[1:closing]
-                else:
-                    # Unquoted: remove an inline comment starting with " ;".
-                    # We deliberately do NOT strip " #" because film notes commonly
-                    # contain "#" (e.g., "roll #3 half-frame").
-                    if " ;" in value:
-                        value = value.split(" ;", 1)[0].rstrip()
-                data[key] = value
-        return data
-    except OSError as exc:
-        raise MetadataParseError(f"I/O error reading '{path}': {exc}")
+
+def parse_ini(path: Path) -> Dict[str, Any]:
+    """Read an INI metadata file: one key=value a line (see ini_value, validate_metadata)."""
+    pairs: List[Tuple[str, str]] = []
+    for line_no, line in enumerate(re.split(r"\r\n|\r|\n", _read_metadata_text(path)), start=1):
+        line = line.strip()
+        # A comment, or a [section] header, which says nothing here.
+        if not line or line[0] in "#;" or re.match(r"^\[[^\]=]*\]$", line):
+            continue
+        key, equals, value = line.partition("=")
+        if not equals:
+            raise MetadataParseError(f"line {line_no} has no '=' ({line!r})")
+        pairs.append((key, ini_value(value)))
+    return validate_metadata(pairs)
 
 
 def find_metadata_file(folder: Path) -> Optional[Path]:
@@ -701,7 +800,9 @@ def build_exif_commands(
     Returns list of tuples: (exif_field, current_value, new_value, description)
     
     Logic:
-    - Make/Model: overwritten with camera info from YAML (searchable in Lightroom)
+    - Make/Model: overwritten with camera info from YAML (searchable in Lightroom);
+      with a camera_make alone the scanner's Model is deleted ("Canon QSS-32_33"
+      is no camera), unless another program set it after a run
     - UserComment, with the scanner info: see usercomment_commands
     """
     commands: List[Tuple[str, str, str, str]] = []
@@ -715,6 +816,11 @@ def build_exif_commands(
     camera_model = _text(metadata.get("camera_model"))
     make_will_change = bool(camera_make and camera_make != snapshot.get("IFD0:Make"))
     model_will_change = bool(camera_model and camera_model != snapshot.get("IFD0:Model"))
+    model_goes = bool(camera_make and not camera_model and snapshot.get("IFD0:Model") is not None)
+    if model_goes and "IFD0:Model" in (changed_since or {}):
+        logger.warning(f"{name}: its Model ({old_model!r}) was set by another program after this tool wrote the "
+                       "file; left as it is, though the metadata file has a camera_make and no camera_model.")
+        model_goes = False
     
     # --- camera_make -> EXIF:Make ---
     if make_will_change:
@@ -723,29 +829,15 @@ def build_exif_commands(
     # --- camera_model -> EXIF:Model ---
     if model_will_change:
         commands.append(("-EXIF:Model", old_model, camera_model, "camera_model"))
+    elif model_goes:
+        # Only IFD0's: the pages of a TIFF may have their own.
+        commands.append(("-IFD0:Model=", old_model, "", "camera_make without a model (the scanner's goes)"))
 
     # --- iso -> EXIF:ISO ---
-    iso = metadata.get("iso")
-    if iso is not None and str(iso).strip() != "":
-        try:
-            iso_val = float(str(iso))
-            if iso_val <= 0:
-                logger.warning(f"ISO must be positive, got '{iso}'. Ignoring.")
-            elif iso_val > 65535:
-                # EXIF:ISO is a 16-bit unsigned integer; larger values cannot be
-                # stored and ExifTool would either error or silently mangle them.
-                logger.warning(f"ISO {iso} exceeds the EXIF maximum of 65535. Ignoring.")
-            else:
-                iso_int = int(iso_val)
-                if iso_val != iso_int:
-                    logger.warning(
-                        f"ISO '{iso}' is not an integer; using {iso_int} (EXIF:ISO has no decimals)."
-                    )
-                current_iso = _shown(snapshot.get("ExifIFD:ISO"))
-                if str(iso_int) != current_iso:
-                    commands.append(("-EXIF:ISO", current_iso, str(iso_int), "iso"))
-        except ValueError:
-            logger.warning(f"Invalid ISO value '{iso}', must be numeric. Ignoring.")
+    iso = iso_value(metadata.get("iso"))
+    current_iso = _shown(snapshot.get("ExifIFD:ISO"))
+    if iso is not None and str(iso) != current_iso:
+        commands.append(("-EXIF:ISO", current_iso, str(iso), "iso"))
 
     # --- lens -> EXIF:LensModel ---
     lens = _text(metadata.get("lens"))
@@ -753,7 +845,8 @@ def build_exif_commands(
         commands.append(("-EXIF:LensModel", _shown(snapshot.get("ExifIFD:LensModel")), lens, "lens"))
 
     commands += usercomment_commands(metadata, snapshot, own or {}, changed_since or {},
-                                     make_will_change or model_will_change, replace_usercomment, name, v100)
+                                     make_will_change or model_will_change or model_goes, replace_usercomment, name,
+                                     v100)
     commands += keyword_commands(snapshot, _text(metadata.get("film")), tool_added or {})
     return commands
 
@@ -1015,10 +1108,6 @@ BINARY_RESTORABLE = {
     "IFD0:Make", "IFD0:Model", "ExifIFD:LensModel",
     "ExifIFD:DateTimeOriginal", "ExifIFD:CreateDate",
 }
-
-# The longest IPTC keyword ExifTool writes without -m.
-IPTC_KEYWORD_LIMIT = 64
-
 
 def _now() -> str:
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
@@ -2232,6 +2321,7 @@ def _decoded_notes(path: Path, timeout: int) -> Dict[str, Any]:
 
 def maker_note_problem(img_path: Path, side_file: Path, camera: bool, timeout: int) -> Optional[str]:
     """
+    "-IFD0:Model=": "IFD0:Model",
     Why the maker note of a side file is not the image's (None if it is).
     ExifTool chooses by the Make how to read a maker note and how to move the
     pointers in it, and the run may change the Make. The same bytes are right
@@ -3877,17 +3967,6 @@ def analyse_image(
     return Analysis(ANALYSED, commands, snapshot)
 
 
-def metadata_problem(metadata: Dict[str, Any]) -> Optional[str]:
-    """Why this metadata file must not be applied to its folder (None if it may)."""
-    film = _text(metadata.get("film"))
-    size = len(film.encode("utf-8"))
-    if size > IPTC_KEYWORD_LIMIT:
-        return (f"film is {size} bytes long ({film!r}); an IPTC keyword holds {IPTC_KEYWORD_LIMIT} "
-                "(a Japanese character takes 3)")
-    if "|" in film:
-        return f"film has a '|' ({film!r}), which separates the fields of the UserComment"
-    return None
-
 
 def process_folder(
     folder: Path,
@@ -4235,22 +4314,13 @@ def main() -> None:
         logger.info(f"Processing: {folder} (metadata: {meta_file.name})")
 
         try:
-            if meta_file.suffix.lower() in (".yaml", ".yml"):
-                metadata = parse_yaml(meta_file)
-            else:
-                metadata = parse_ini(meta_file)
+            metadata = read_metadata(meta_file)
         except MetadataParseError as exc:
-            logger.error(f"Skipping folder {folder}: {exc}")
+            logger.error(f"Nothing written in {folder}: {meta_file.name}: {exc}.")
+            bad_folders.append(folder)
             continue
-
-        # Basic date validation inside metadata
-        for date_field in ("date", "scan_date"):
-            raw = metadata.get(date_field)
-            if raw and parse_date(str(raw)) is None:
-                logger.warning(
-                    f"Field '{date_field}' has invalid format in '{meta_file}': '{raw}'. Ignoring."
-                )
-                metadata.pop(date_field, None)
+        if not any(_text(value).strip() for value in metadata.values()):
+            logger.info(f"{meta_file.name} is empty (every field blank): it asks for no change.")
 
         # One bad folder must not abort the remaining folders of a batch.
         try:
@@ -4283,3 +4353,8 @@ if __name__ == "__main__":
         print()
         logger.error("Interrupted by user (Ctrl+C).")
         sys.exit(130)
+    bad_folders: List[Path] = []  # their metadata file cannot be used
+    if bad_folders:
+        logger.error(f"Folders left out, their metadata file cannot be used: {len(bad_folders)} "
+                     f"({'; '.join(str(f) for f in bad_folders)})")
+    if total_failed or bad_folders:

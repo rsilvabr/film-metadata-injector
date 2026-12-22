@@ -331,15 +331,15 @@ class TestParsing(unittest.TestCase):
             "; comment line\n"
             "camera_make=Olympus\n"
             "notes=roll #3 half frame\n"
-            "key=value=with=equals\n"
-            "url=http://x.com/a;b\n",
+            "lens=value=with=equals\n"
+            "dev=http://x.com/a;b\n",
             encoding="utf-8",
         )
         data = self.fmi.parse_ini(path)
         self.assertEqual(data["camera_make"], "Olympus")
         self.assertEqual(data["notes"], "roll #3 half frame")
-        self.assertEqual(data["key"], "value=with=equals")
-        self.assertEqual(data["url"], "http://x.com/a;b")
+        self.assertEqual(data["lens"], "value=with=equals")
+        self.assertEqual(data["dev"], "http://x.com/a;b")
 
     def test_date_parsing(self) -> None:
         self.assertIsNone(self.fmi.parse_date("2023-02-30"))

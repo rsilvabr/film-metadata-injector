@@ -291,7 +291,7 @@ class TestCharset(TextCase):
                 output = self.apply(img.parent, f"film={film}\niso=200\n", rc=1)
                 if reason:
                     self.assertIn(reason, output)
-                    self.assertIn("Total images with failures: 2", output)
+                    self.assertIn("Folders left out, their metadata file cannot be used: 1", output)
                     self.assertNotIn("b.jpg", output)
                     self.assertEqual(img.read_bytes(), raw)
                 else:
