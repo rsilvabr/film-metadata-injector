@@ -120,6 +120,23 @@ class TestScanRule(DatesCase):
                          {k: v for k, v in before.items() if k.startswith(("IFD0", "XMP", "IPTC"))})
         self.assertNotIn("ExifIFD:ISO", after)
 
+    def test_a_restore_does_not_forget_a_date_corrected_by_hand(self) -> None:
+        """Round 2 check, minor 2: with a run between the correction and the restore, it was replaced."""
+        for between in (True, False):
+            for blank in (None, shapes.NORITSU_BLANK):
+                with self.subTest(between=between, blank=blank):
+                    img = self.roll(folder=f"r{between}{blank is None}", exif=exif_dates(None, blank))
+                    self.apply(img.parent, "date=2023-03-01\niso=200\n")
+                    fmi.run_exiftool_with_args_file(["-overwrite_original", f"-ExifIFD:DateTimeOriginal={OLD}", str(img)])
+                    if between:
+                        self.apply(img.parent, "date=2023-03-01\niso=400\n")
+                    self.assertEqual(self.restore(img.parent).returncode, 0)
+                    self.assertEqual(self.tags(img, DTO, CREATE, "ExifIFD:ISO"), [OLD, blank, None])
+                    for _ in range(2):
+                        output = self.apply(img.parent, "date=2023-03-01\niso=200\n")
+                        self.assertIn("DateTimeOriginal was changed by another program", output)
+                        self.assertEqual(self.tags(img, DTO, CREATE, "ExifIFD:ISO"), [OLD, blank, "200"])
+
     def test_scan_date_another_program_changed_is_left(self) -> None:  # invariant 8
         img = self.roll()
         ini = "date=2023-03-01\nscan_date=2024-03-10\n"

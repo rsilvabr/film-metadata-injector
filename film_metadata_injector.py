@@ -2501,6 +2501,25 @@ def _plan_backup_restore(
     return targets, left, sorted(set(undone)), unsure_left, None
 
 
+def _history(
+    record: Dict[str, Any], snapshot: Dict[str, Any]
+) -> List[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]]:
+    """
+    The runs and restores of a backup as (entry, tags before, tags after),
+    oldest first. An interrupted run counts as far as its values show in the
+    file (snapshot: the tags now); one that shows nothing is left out.
+    """
+    steps = []
+    for entry in record["entries"]:
+        before, after = entry.get("before"), entry.get("after")
+        if entry.get("action") == "inject" and (entry.get("status") == "pending" or not isinstance(after, dict)):
+            after, _ = _settle_pending(entry, snapshot)
+            if after is None:
+                continue
+        steps.append((entry, before if isinstance(before, dict) else {}, after if isinstance(after, dict) else {}))
+    return steps
+
+
 def own_tags(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
     What the backup says about the values in the file now, as (own,
@@ -2516,7 +2535,9 @@ def own_tags(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any]) -> Tupl
 
     The restore's plan names a tag as left only while the newest run is the
     one that wrote it. A later run that wrote other tags recorded the other
-    program's value as the one it found, so that is looked up here.
+    program's value as the one it found, so that is looked up here. For the
+    same reason a restore does not always name such a tag: it forgets only
+    the tags it put back.
     """
     if record is None:
         return {}, {}
@@ -2525,18 +2546,14 @@ def own_tags(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any]) -> Tupl
     # The value each tag got from the newest run that changed it, and that no
     # later restore undid.
     wrote: Dict[str, Any] = {}
-    for entry in record["entries"]:
+    for entry, before, after in _history(record, snapshot):
         if entry.get("action") == "restore":
             if entry.get("status") != "failed":
-                wrote = {tag: value for tag, value in wrote.items() if tag in (entry.get("left") or [])}
+                wrote = {tag: value for tag, value in wrote.items() if tag in (entry.get("left") or [])
+                         or (tag not in (entry.get("restored") or []) and after.get(tag) != value)}
             continue
-        after = entry.get("after")
-        if entry.get("status") == "pending" or not isinstance(after, dict):
-            after, _ = _settle_pending(entry, snapshot)
-        if after is None:
-            continue  # nothing of that interrupted run shows
-        for tag in set(entry["before"]) | set(after):
-            if entry["before"].get(tag) != after.get(tag):
+        for tag in set(before) | set(after):
+            if before.get(tag) != after.get(tag):
                 wrote[tag] = after.get(tag)
     changed_since = {tag: wrote.get(tag) for tag in left}
     changed_since.update({tag: value for tag, value in wrote.items()
