@@ -851,3 +851,70 @@ The script cannot tell a wrong scan date from a right one. Documented: `scan_dat
 - An image whose tags another program changes between the analysis and the write is left alone ("Run again").
 - An XMP date that ExifTool could not write back exactly, a `DateTimeOriginal` that is neither a date nor blank, an EXIF date outside the ExifIFD, and a BigTIFF are refused with the reason, in the dry run too.
 - The dry run counts the files the run would refuse as failures (exit code 1).
+
+---
+
+## v1.1.0-dev3 — Audit of 2026-12-18, round 3: keywords, IPTC, UserComment
+
+Regression tests: `tests/test_keywords_iptc.py`, new rows in `tests/shapes.py` + `tests/test_shape_matrix.py`, `tests/test_dates.py`.
+
+### Bug B4: film names in Japanese became `?` in the IPTC keywords
+**Severity:** HIGH
+
+**What it did:** ExifTool writes `?` for characters that an IPTC block not marked as UTF-8 cannot hold. dev2 refused such files.
+
+**Fix:** a new block is marked as UTF-8, and so is an unmarked block that holds only ASCII. A block with other text in it (or another mark) gets ASCII text only; anything else refuses the file, in the dry run too. A `film` over 64 bytes, or with a `|`, stops the folder before any image is opened.
+
+### Bug B3 (film): a corrected film stayed next to the old one
+**Severity:** MEDIUM
+
+**Fix:** the old name is taken out of each list where the backups say that this script added it.
+
+### Bug M12: other programs' keywords were rewritten
+**Severity:** MEDIUM
+
+**What it did:** both keyword lists were read print-converted, merged and written again: `1.50` became `1.5`, `1e5` became `100000.0`, duplicates went, and each list got the other's words.
+
+**Fix:** only the film is added. Nothing else in a list is written. `--dedup-mode` is accepted and does nothing.
+
+### Bug M7, M17: UserComment
+**Severity:** MEDIUM
+
+**What it did:** another program's `UserComment` was replaced without a word. `Scanner:` in the notes was taken for the scanner. A camera corrected in the metadata file could be written as the scanner.
+
+**Fix:** another program's text is left, with a warning (`--replace-usercomment` replaces it). The fields are read in their fixed order. The scanner's `Make` and `Model` come from the backup.
+
+### Bug M19: the IPTC digest was stale after a run
+**Severity:** LOW
+
+**Fix:** a digest that was right before the run is made right again (in a TIFF in a second pass). An absent or stale one is left.
+
+### Bug M5 (IPTC): `IPTC:DateCreated` kept the day of the scan
+**Severity:** LOW
+
+**Fix:** it follows the date where the file has it. A real day of the scan moves to `CreateDate` if there is none.
+
+### SilverFast TIFFs could not be written with a Canon, Nikon or Minolta camera
+**Severity:** HIGH
+
+**What it did:** ExifTool takes SilverFast's own maker note for the camera's and refuses the file ("Maker notes could not be parsed").
+
+**Fix:** the `Make` of these files is written alone, in a step of its own with ExifTool's `-m`; the step may change nothing else, and the note must keep its bytes.
+
+### A camera's maker notes could be broken by the new Make
+**Severity:** MEDIUM (only with `--include-camera-files`)
+
+**Fix:** they are compared before and after on the new version; if they do not read the same, the file is refused.
+
+### Dates: the minors of the round 2 check
+- A roll date that the backup does not know (written by v1.0.0, or the folder moved) went to `CreateDate` as if it were the date of the scan.
+- A date corrected by hand was replaced after a restore, if another run had come in between.
+- A date corrected only in the XMP, or a time zone added by hand, was set back without a word.
+- A new `CreateDate` kept the fraction and the time zone of the old one.
+- A real `XMP-exif:DateTimeDigitized` was overwritten when `CreateDate` was blank.
+- `date=2023-03-01 14:30:00.5` was ignored whole; a blank `SubSecTimeOriginal` refused the file.
+
+### Also changed
+- Every value a run writes must read back exactly, or the new version is thrown away (before: only the IPTC keywords, and loosely).
+- White space at the end of a value of the metadata file is dropped.
+- Backup format 4 (`IPTC:CodedCharacterSet`, `IPTC:DateCreated`, `Photoshop:IPTCDigest`).
