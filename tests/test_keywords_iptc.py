@@ -92,6 +92,21 @@ class TestKeywords(TextCase):
                 self.assertEqual(self.keywords(img), ([there], [there]))
                 self.assertIn("No changes needed", self.apply(img.parent, f"film={film}\n"))
 
+    def test_empty_xmp_lists(self) -> None:
+        """An empty list and a list with an empty item read the same; ExifTool drops only the first."""
+        bag = b"<rdf:Bag><rdf:li>@</rdf:li></rdf:Bag>"
+        for i, (xmp, lists) in enumerate(((b"<rdf:Bag/>", [GOLD]), (b"<rdf:Bag><rdf:li/></rdf:Bag>", ["", GOLD]))):
+            img = self.roll(folder=f"r{i}", xmp=shapes.xmp_subjects("@").replace(bag, xmp))
+            before = self.dump(img)
+            self.assertEqual(before["XMP-dc:Subject"], "")
+            self.assertEqual(self.run_here(img.parent, film=GOLD)[0], (1, 0, 0))
+            self.assertEqual(self.keywords(img)[1], lists)
+            self.assertEqual(self.run_here(img.parent, film=GOLD)[0], (0, 0, 0))
+            self.assertEqual(self.run_here(img.parent, film=PORTRA)[0], (1, 0, 0))
+            self.assertEqual(self.keywords(img)[1], [*lists[:-1], PORTRA])
+            self.assertEqual(self.restore_here(img.parent)[0], (1, 0, 1))
+            self.assert_same_file(before, img, "restore")
+
     def test_film_in_one_list_only(self) -> None:
         img = self.roll(exif=exif_dates())
         self.edit(img, f"-XMP-dc:Subject={GOLD}", "-XMP-dc:Subject=x")

@@ -2525,6 +2525,7 @@ def _backup_and_apply_locked(
         return FAILED
 
     intended = intended_values(before, commands)
+    planned = dict(intended)
     problem = (iptc_text_problem(iptc_text_state(iptc[0] if iptc else None), commands)
                or restore_problem(before, intended))
     if problem:
@@ -2628,6 +2629,11 @@ def _backup_and_apply_locked(
                 digest_now = after.pop("@" + CURRENT_DIGEST_TAG, None)
                 if refresh and digest_is_current(after, digest_now):
                     intended[DIGEST_TAG] = after[DIGEST_TAG]
+                subject = _items(intended.get("XMP-dc:Subject"))
+                if before.get("XMP-dc:Subject") == "" and after.get("XMP-dc:Subject") == _single(subject[1:]):
+                    # An empty list reads like a list with one empty item;
+                    # ExifTool keeps the item and drops the empty list.
+                    intended["XMP-dc:Subject"] = _single(subject[1:])
                 problem = (side_file_image_problem(tmp, image_hash, after.pop(IMAGE_HASH_KEY, ""), pixel_hash)
                            or read_back_problem(intended, after, bool(warnings))
                            or maker_note_problem(img_path, tmp, bool(camera), timeout))
@@ -2651,9 +2657,9 @@ def _backup_and_apply_locked(
         _drop_entry(record, entry, bpath, old_version)
         return UNCHANGED if ok and not problem else FAILED
     try:
-        if refresh:
-            # The entry said "new" so far: a run killed right after the swap
-            # must find its own value.
+        if intended != planned:
+            # The entry said "new" for the digest so far: a run killed right
+            # after the swap must find its own value.
             _save_backup(bpath, record)
     except OSError as exc:
         logger.error(f"Could not write backup '{bpath}': {exc}. '{img_path.name}' was not changed.")
