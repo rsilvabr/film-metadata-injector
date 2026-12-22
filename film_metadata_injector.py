@@ -3816,6 +3816,10 @@ def _restore_image_locked(
         logger.debug(f"{img_path.name}: managed tags already match the backup.")
         record_restore(current)
         return not_back(current) if unsure else "unchanged"
+    locked = read_only_problem(img_path)
+    if locked:
+        logger.error(f"'{img_path}' was not restored: {locked}.")
+        return "failed"
 
     workdir: List[Path] = []
 
@@ -4471,7 +4475,8 @@ def analyse_image(
         commands.append((_NEW_DIGEST[0], snapshot[DIGEST_TAG], _NEW_DIGEST[1], "IPTC digest (kept current)"))
     commands = in_write_order(commands)
     if commands:
-        problem = (iptc_text_problem(state, commands)
+        problem = (read_only_problem(img_path)
+                   or iptc_text_problem(state, commands)
                    or restore_problem(snapshot, intended_values(snapshot, commands))
                    or write_problem(img_path, iptc[0] if iptc else None, commands, snapshot, options.timeout, own))
         if problem:
