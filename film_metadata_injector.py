@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -86,21 +87,21 @@ else:
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-__version__ = "1.1.0-dev2"
+__version__ = "1.1.0-dev3"
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".tif", ".tiff"}
 METADATA_FILENAMES = ["film-metadata.yaml", "film-metadata.yml", "film-metadata.ini"]
 
-# Backups (format 2 and 3, since 1.1.0): one small JSON per image, holding only
+# Backups (format 2 to 4, since 1.1.0): one small JSON per image, holding only
 # the tags this script manages, stored OUTSIDE the photo library under a single
 # root that mirrors the image's path:
 #   <backup root>\D\2017\170401_Film4\05000001.jpg.fmi-backup.json
 BACKUP_SUFFIX = ".fmi-backup.json"
 BACKUP_FORMAT = "film-metadata-injector-backup"
-# 2: 1.1.0-dev1. 3: 1.1.0-dev2, which manages more date tags (see
-# _TAGS_SINCE_FORMAT_3). A file of format 2 is read as it is, and saved as 3
-# when it gets a new entry.
-BACKUP_FORMAT_VERSION = 3
+# 2: 1.1.0-dev1. 3: 1.1.0-dev2, which manages more date tags. 4: 1.1.0-dev3,
+# which manages more IPTC tags (see _first_format). An older file is read as
+# it is, and saved as 4 when it gets a new entry.
+BACKUP_FORMAT_VERSION = 4
 DEFAULT_BACKUP_ROOT = Path.home() / "film-metadata-injector-backups"
 
 # Format 1 (v1.0.0): a full metadata dump per image inside the roll folder.
@@ -154,12 +155,20 @@ SNAPSHOT_READ_ARGS: List[str] = [
     "-IPTC:EnvelopeRecordVersion",
 ]
 
-# The tags of the list above that a backup of format 2 never holds: not
-# finding them there says nothing about the file.
 _TAGS_SINCE_FORMAT_3 = re.compile(
     r"^(?!XMP-|IPTC).*:(SubSecTime|OffsetTime)(Original|Digitized)$"
     r"|^XMP-exif:DateTimeOriginal$|^XMP-photoshop:DateCreated$"
 )
+_TAGS_SINCE_FORMAT_4 = re.compile(r"^IPTC\d*:(CodedCharacterSet|DateCreated)$|^Photoshop:IPTCDigest$")
+
+
+def _first_format(tag: str) -> int:
+    """
+    The backup format that first reads this tag of the list above. An older
+    backup never holds it: not finding it there says nothing about the file.
+    """
+    return 4 if _TAGS_SINCE_FORMAT_4.match(tag) else 3 if _TAGS_SINCE_FORMAT_3.match(tag) else 2
+
 
 # Read together with the snapshot but never written nor stored: a file that
 # has one of these was made by a camera, not by a scanner.
@@ -549,15 +558,45 @@ def _shown(value: Any) -> str:
                      for item in _items(value))
 
 
+def _keyword_key(text: str) -> str:
+    """What makes two keywords the same one: letter case, spaces around it and the Unicode form do not count."""
+    return unicodedata.normalize("NFC", text).strip().casefold()
+
+
+def keyword_commands(
+    snapshot: Dict[str, Any], film: str, tool_added: Dict[str, List[str]]
+) -> List[Tuple[str, str, str, str]]:
+    """
+    The keyword commands of one image: the film is added to the IPTC keywords
+    and to XMP-dc:Subject, each list on its own, if it is not there yet, and
+    an earlier film name that this tool added to that list (tool_added: see
+    tool_added_items) is taken out. Nothing else in a list is written, and
+    nothing is copied from one list to the other.
+    """
+    commands: List[Tuple[str, str, str, str]] = []
+    if not film:
+        return commands
+    for tag, field, name in (("XMP-dc:Subject", "-XMP-dc:Subject", "XMP Subject"),
+                             ("IPTC:Keywords", "-IPTC:Keywords", "Keywords")):
+        items = _items(snapshot.get(tag))
+        shown = _shown(snapshot.get(tag))
+        old = [item for item in tool_added.get(tag, []) if item != film and item in items]
+        commands += [(field + "-=", shown, item, f"film (old name out of {name})") for item in old]
+        if not any(isinstance(item, str) and item not in old and _keyword_key(item) == _keyword_key(film)
+                   for item in items):
+            commands.append((field + "+=", shown, film, f"film ({name})"))
+    return commands
+
+
 def build_exif_commands(
     metadata: Dict[str, Any],
     snapshot: Dict[str, Any],
-    dedup_mode: str = "normalize",
+    tool_added: Optional[Dict[str, List[str]]] = None,
 ) -> List[Tuple[str, str, str, str]]:
     """
     Build a list of ExifTool commands from the metadata file: every field but
     the dates (see date_commands). snapshot: the file's tags, exactly as they
-    are in it (read_tag_snapshot).
+    are in it (read_tag_snapshot). tool_added: see keyword_commands.
     Returns list of tuples: (exif_field, current_value, new_value, description)
     
     Logic:
@@ -654,47 +693,7 @@ def build_exif_commands(
         if new_uc != current_uc:
             commands.append(("-EXIF:UserComment", current_uc, new_uc, "comprehensive metadata"))
 
-    # --- film -> IPTC:Keywords + XMP-dc:Subject ---
-    if film:
-        film_str = film
-        # The keyword lists of each metadata family, exactly as they are.
-        iptc_raw = [kw for kw in _items(snapshot.get("IPTC:Keywords")) if isinstance(kw, str)]
-        xmp_raw = [kw for kw in _items(snapshot.get("XMP-dc:Subject")) if isinstance(kw, str)]
-        iptc_shown, xmp_shown = _shown(snapshot.get("IPTC:Keywords")), _shown(snapshot.get("XMP-dc:Subject"))
-        # Build unified deduplicated list preserving first-seen order.
-        # Matching is case-insensitive so a roll re-tagged as "kodak portra 400"
-        # does not pile up next to an existing "Kodak Portra 400"; the casing
-        # already in the file wins, since that is what the user's catalog shows.
-        existing_keywords: list[str] = []
-        seen: set[str] = set()
-        for kw in iptc_raw + xmp_raw:
-            if kw.casefold() not in seen:
-                existing_keywords.append(kw)
-                seen.add(kw.casefold())
-        film_present = film_str.casefold() in seen
-
-        needs_rewrite = False
-        if not film_present:
-            needs_rewrite = True
-            final_keywords = existing_keywords + [film_str]
-        else:
-            final_keywords = existing_keywords
-            # Rewrite if either family differs from the desired final list.
-            if iptc_raw != final_keywords or xmp_raw != final_keywords:
-                needs_rewrite = True
-
-        if dedup_mode == "normalize" and needs_rewrite:
-            commands.append(("-IPTC:Keywords=", iptc_shown, "", "film (clear Keywords)"))
-            for kw in final_keywords:
-                commands.append(("-IPTC:Keywords=", "", kw, "film (Keywords)"))
-            commands.append(("-XMP-dc:Subject=", xmp_shown, "", "film (clear XMP Subject)"))
-            for kw in final_keywords:
-                commands.append(("-XMP-dc:Subject=", "", kw, "film (XMP Subject)"))
-        elif not film_present:
-            # Preserve mode (or normalize with no changes needed): only append if absent.
-            commands.append(("-Keywords+=", iptc_shown, film_str, "film (Keywords)"))
-            commands.append(("-XMP-dc:Subject+=", xmp_shown, film_str, "film (XMP Subject)"))
-
+    commands += keyword_commands(snapshot, film, tool_added or {})
     return commands
 
 
@@ -1692,7 +1691,7 @@ def _valid_tags(tags: Any) -> bool:
 
 
 def _load_backup(path: Path) -> Optional[Dict[str, Any]]:
-    """Read a backup of format 2 or 3. None if there is none; BackupError if it is unusable."""
+    """Read a backup of format 2 to 4. None if there is none; BackupError if it is unusable."""
     if not path.exists():
         return None
     try:
@@ -1838,9 +1837,11 @@ _COMMAND_TARGETS: Dict[str, str] = {
     "-XMP-exif:DateTimeOriginal": "XMP-exif:DateTimeOriginal",
     "-XMP-photoshop:DateCreated": "XMP-photoshop:DateCreated",
     "-IPTC:Keywords=": "IPTC:Keywords",
+    "-IPTC:Keywords+=": "IPTC:Keywords",
+    "-IPTC:Keywords-=": "IPTC:Keywords",
     "-XMP-dc:Subject=": "XMP-dc:Subject",
-    "-Keywords+=": "IPTC:Keywords",
     "-XMP-dc:Subject+=": "XMP-dc:Subject",
+    "-XMP-dc:Subject-=": "XMP-dc:Subject",
 }
 
 
@@ -1850,19 +1851,29 @@ def intended_values(
     """
     What a run means to leave in each tag it writes (None = deleted),
     worked out from the commands the way ExifTool applies them: in a list
-    tag the first assignment replaces the list and the next ones add to it.
+    tag the first assignment replaces the list and the next ones add to it;
+    "-=" takes every item equal to the value out, and what "+=" adds then
+    goes where the first of them was (without one: at the end).
     Raises ValueError for a command that is not in _COMMAND_TARGETS: the
     backup would not know what it changes, so nothing may be written.
     """
     state: Dict[str, List[Any]] = {}
     replaced: set = set()
+    freed: Dict[str, int] = {}  # where in the list the next added item goes
     for field, _, new_val, _ in commands:
         tag = _COMMAND_TARGETS.get(field)
         if tag is None:
             raise ValueError(f"{field!r} writes a tag that the backup does not cover")
         current = state.get(tag, _items(before.get(tag)))
-        if field.endswith("+="):
-            state[tag] = current + [new_val]
+        if field.endswith("-="):
+            if new_val in current:
+                freed[tag] = min(current.index(new_val), freed.get(tag, len(current)))
+            state[tag] = [item for item in current if item != new_val]
+        elif field.endswith("+="):
+            at = freed.get(tag, len(current))
+            state[tag] = current[:at] + [new_val] + current[at:]
+            if tag in freed:
+                freed[tag] = at + 1
         elif tag in ("IPTC:Keywords", "XMP-dc:Subject"):
             if tag not in replaced:
                 current = []
@@ -1991,7 +2002,7 @@ def _settle_pending(
     before = entry["before"]
     intended = entry.get("intended")
     if not isinstance(intended, dict):  # entries of the first 1.1.0-dev1 build
-        known = {t: v for t, v in current.items() if t in before or not _TAGS_SINCE_FORMAT_3.match(t)}
+        known = {t: v for t, v in current.items() if t in before or _first_format(t) == 2}
         return (None if known == before else known), []
     after = dict(before)
     landed_blocks = set()
@@ -2563,6 +2574,32 @@ def own_tags(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any]) -> Tupl
             {tag: value for tag, value in changed_since.items() if tag not in SIDE_EFFECT_TAGS})
 
 
+def tool_added_items(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any], tag: str) -> List[str]:
+    """
+    The items of a keyword list that this tool added and that are still in
+    it, whatever another program did to the rest of the list. A restore that
+    put the list back forgets them. The runs of 1.1.0-dev1 and -dev2 also
+    copied other programs' keywords from one list to the other: of theirs
+    only the film name they wrote (it is in their UserComment) counts.
+    """
+    added: List[Any] = []
+    for entry, before, after in [] if record is None else _history(record, snapshot):
+        old, new = _items(before.get(tag)), _items(after.get(tag))
+        added = [item for item in added if item in old]  # what another program took out is not ours any more
+        if entry.get("action") == "restore":
+            put_back = tag in (entry.get("restored") or [])
+            added = [] if put_back else [item for item in added if item in new]
+            continue
+        fresh = [item for item in new if item not in old]
+        if _entry_format(entry) < 4:
+            comment = after.get("ExifIFD:UserComment")
+            film = re.match(r"Film: ([^|]*?)(?: \| |$)", comment) if isinstance(comment, str) else None
+            fresh = [item for item in fresh if film and item == film.group(1)]
+        added = [item for item in added if item in new] + fresh
+    now = _items(snapshot.get(tag))
+    return [item for item in added if isinstance(item, str) and item in now]
+
+
 # The tags that say something about a date, and the date they belong to.
 _DATE_COMPANIONS = {
     _SUBSEC_O: _DTO, _OFFSET_O: _DTO, **{tag: _DTO for tag in _XMP_DATE_COPIES},
@@ -2577,7 +2614,7 @@ def _entry_format(entry: Dict[str, Any]) -> int:
 
 def _entry_knows(entry: Dict[str, Any], tag: str) -> bool:
     """Whether the run read this tag, so that not finding it in the entry means the file did not have it."""
-    return _entry_format(entry) >= 3 or not _TAGS_SINCE_FORMAT_3.match(tag)
+    return _entry_format(entry) >= _first_format(tag)
 
 
 def _says_date(value: Any, date: Any) -> bool:
@@ -3287,7 +3324,6 @@ def _print_plain_table(changes: List[Tuple[Path, str, str, str, str]]) -> None:
 class AnalysisOptions(NamedTuple):
     """The choices that decide what is written to an image. images: how many the folder has."""
 
-    dedup_mode: str = "normalize"
     cleanup_xmp_dtd: bool = False
     include_camera_files: bool = False
     timeout: int = 60
@@ -3340,6 +3376,7 @@ def analyse_image(
         record = _load_backup(backup_path_for(img_path, backup_root))
         own, changed_since = own_tags(record, snapshot)
         edited = edited_companions(record, snapshot)
+        tool_added = {tag: tool_added_items(record, snapshot, tag) for tag in ("IPTC:Keywords", "XMP-dc:Subject")}
     except BackupError as exc:
         logger.error(f"{exc}. '{img_path.name}' was not changed; fix or move that file first.")
         return failed
@@ -3349,7 +3386,7 @@ def analyse_image(
     except DateRefused as exc:
         logger.error(f"'{img_path.name}' was not changed: {exc}.")
         return failed
-    commands += build_exif_commands(metadata, snapshot, options.dedup_mode)
+    commands += build_exif_commands(metadata, snapshot, tool_added)
     if commands:
         problem = restore_problem(snapshot, intended_values(snapshot, commands))
         if problem:
@@ -3369,7 +3406,6 @@ def process_folder(
     apply: bool,
     workers: int = 1,
     timeout_override: Optional[int] = None,
-    dedup_mode: str = "normalize",
     cleanup_xmp_dtd: bool = False,
     backup_root: Path = DEFAULT_BACKUP_ROOT,
     include_camera_files: bool = False,
@@ -3404,7 +3440,7 @@ def process_folder(
     # Phase 1: Analysis (parallel if workers > 1)
     # The place in the folder is fixed here, before any image is read: a file
     # that fails or is skipped keeps its second.
-    options = AnalysisOptions(dedup_mode, cleanup_xmp_dtd, include_camera_files, timeout, len(images))
+    options = AnalysisOptions(cleanup_xmp_dtd, include_camera_files, timeout, len(images))
 
     def analyse(index: int, img_path: Path) -> Analysis:
         try:
@@ -3572,9 +3608,9 @@ def parse_cli_args() -> argparse.Namespace:
         "--dedup-mode",
         type=str,
         choices=["preserve", "normalize"],
-        default="normalize",
-        help="Keyword deduplication mode. 'preserve' only appends if absent; "
-             "'normalize' rewrites keyword lists to remove duplicates. Default: normalize",
+        default=None,
+        help="No longer used (accepted so that old commands still run): the film name is "
+             "added where it is missing, and no other keyword is changed.",
     )
     parser.add_argument(
         "--cleanup-xmp-dtd",
@@ -3621,6 +3657,8 @@ def main() -> None:
     logger.info(f"film-metadata-injector {__version__}")
     if args.scanner_threshold is not None:
         logger.info("--scanner-threshold is no longer used: the roll date replaces whatever date the scanner wrote.")
+    if args.dedup_mode is not None:
+        logger.info("--dedup-mode is no longer used: only the film name is added, other keywords are not changed.")
     check_exiftool()
 
     backup_root = Path(os.path.abspath(str(args.backup_root.expanduser())))
@@ -3717,7 +3755,7 @@ def main() -> None:
         try:
             modified, failed, skipped = process_folder(
                 folder, metadata, args.apply, args.workers,
-                args.timeout, args.dedup_mode, args.cleanup_xmp_dtd,
+                args.timeout, args.cleanup_xmp_dtd,
                 backup_root, args.include_camera_files,
             )
         except Exception as exc:

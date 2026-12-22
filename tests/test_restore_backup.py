@@ -522,14 +522,9 @@ class TestExactValues(RestoreTestCase):
         img = self.make_image(folder / "r.jpg")
         write_exact(img, "-m", "-IPTC:Keywords=" + "K" * 80, "-IPTC:Keywords=short")
         (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
-        # Since 1.1.0-dev2 the default mode, which writes the whole list again,
-        # refuses this file: ExifTool would cut the long keyword.
-        before = img.read_bytes()
-        result = self.inject(folder)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("exceeds length limit", result.stdout + result.stderr)
-        self.assertEqual(img.read_bytes(), before)
-        self.check(img, ["IPTC:Keywords"], "--dedup-mode", "preserve")
+        # Since 1.1.0-dev3 a run adds the film and writes no other keyword, so
+        # ExifTool does not cut the long one (I5 of the shape table).
+        self.check(img, ["IPTC:Keywords"])
 
     def test_usercomment_that_cannot_be_written_back_blocks_the_image(self) -> None:
         # A UserComment in Shift-JIS with an undefined character code: ExifTool

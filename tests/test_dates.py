@@ -399,13 +399,16 @@ class TestBackupVersion(DatesCase):  # S7
         return json.loads(fmi.backup_path_for(img, self.backups).read_text(encoding="utf-8"))
 
     def as_dev1(self, img: Path) -> None:
-        """Turn the record into what 1.1.0-dev1 left: format 2, without the tags of format 3."""
+        """Turn the record into what 1.1.0-dev1 left: format 2, without the tags of the later ones."""
+        self.as_old(img, 2)
+
+    def as_old(self, img: Path, version: int) -> None:
         data = self.record(img)
-        data["format_version"] = 2
+        data["format_version"] = version
         for entry in data["entries"]:
-            entry["tool_version"] = "1.1.0-dev1"
+            entry["tool_version"] = f"1.1.0-dev{version - 1}"
             for key in {"before", "after", "intended"} & set(entry):
-                entry[key] = {t: v for t, v in entry[key].items() if not fmi._TAGS_SINCE_FORMAT_3.match(t)}
+                entry[key] = {t: v for t, v in entry[key].items() if fmi._first_format(t) <= version}
         fmi.backup_path_for(img, self.backups).write_text(json.dumps(data), encoding="utf-8")
 
     def test_a_dev1_record_gets_new_entries_and_restores_everything(self) -> None:
@@ -419,7 +422,7 @@ class TestBackupVersion(DatesCase):  # S7
         self.apply(img.parent, "date=2023-03-08\n")
         self.assertEqual(self.tags(img, DTO, CREATE, shapes.SUB_O, XMP_DTO),
                          ["2023:03:08 00:00:00", SCANNED, None, "2023:03:08 00:00:00"])
-        self.assertEqual(self.record(img)["format_version"], 3)
+        self.assertEqual(self.record(img)["format_version"], 4)
         self.assertEqual(self.restore(img.parent).returncode, 0)
         self.assert_same_file(before, img, "restore of a record begun by dev1")
 
