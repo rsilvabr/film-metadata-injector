@@ -125,6 +125,7 @@ MANAGED_TAGS: Dict[str, str] = {
     "EXIF:UserComment": "-EXIF:UserComment=",
     "IPTC:CodedCharacterSet": "-IPTC:CodedCharacterSet=",
     "IPTC:Keywords": "-IPTC:Keywords=",
+    "Photoshop:IPTCDigest": "-Photoshop:IPTCDigest=",
     "XMP:Subject": "-XMP-dc:Subject=",
     "XMP:DateTimeDigitized": "-XMP-exif:DateTimeDigitized=",
     "XMP:DateTimeOriginal": "-XMP-exif:DateTimeOriginal=",
@@ -155,6 +156,7 @@ SNAPSHOT_READ_ARGS: List[str] = [
     "-XMP-x:XMPToolkit",
     "-IPTC:ApplicationRecordVersion",
     "-IPTC:EnvelopeRecordVersion",
+    "-Photoshop:IPTCDigest",
 ]
 
 _TAGS_SINCE_FORMAT_3 = re.compile(
@@ -175,6 +177,13 @@ def _first_format(tag: str) -> int:
 # Read together with the snapshot but never written nor stored: a file that
 # has one of these was made by a camera, not by a scanner.
 CAMERA_TAGS: List[str] = ["ExifIFD:ExposureTime", "ExifIFD:FNumber"]
+
+# Photoshop and Lightroom store the MD5 of the IPTC block next to it. A
+# program that finds another one there knows that the IPTC was changed after
+# the XMP. CURRENT_DIGEST_TAG is what ExifTool computes for the block as it is
+# (read like the tags above).
+DIGEST_TAG, CURRENT_DIGEST_TAG = "Photoshop:IPTCDigest", "File:CurrentIPTCDigest"
+NO_IPTC_DIGEST = hashlib.md5(b"").hexdigest()
 
 # The side-effect tags above (family-1 name -> the block they belong to).
 # ExifTool sets them by itself when it rewrites XMP or IPTC: XMPToolkit gets
@@ -1910,6 +1919,10 @@ def _image_lock(backup_file: Path):
             pass  # another run already holds it again
 
 
+# The command that makes the digest current. Its value is known only once the
+# block is written (see refresh_digest).
+_NEW_DIGEST = ("-Photoshop:IPTCDigest", "new")
+
 # Where each injection command lands (family-1), to predict what a run writes.
 _COMMAND_TARGETS: Dict[str, str] = {
     "-EXIF:Make": "IFD0:Make",
@@ -1929,7 +1942,8 @@ _COMMAND_TARGETS: Dict[str, str] = {
     "-XMP-exif:DateTimeDigitized=": "XMP-exif:DateTimeDigitized",
     "-XMP-exif:DateTimeOriginal": "XMP-exif:DateTimeOriginal",
     "-XMP-photoshop:DateCreated": "XMP-photoshop:DateCreated",
-    _IPTC_MARK: "IPTC:CodedCharacterSet",
+    _IPTC_MARK: IPTC_MARK_TAG,
+    _NEW_DIGEST[0]: DIGEST_TAG,
     "-IPTC:Keywords=": "IPTC:Keywords",
     "-IPTC:Keywords+=": "IPTC:Keywords",
     "-IPTC:Keywords-=": "IPTC:Keywords",
@@ -1982,9 +1996,19 @@ def intended_values(
 _RAW_VALUES = {(_IPTC_MARK, "UTF8"): "\x1b%G"}
 
 
+def digest_is_current(snapshot: Dict[str, Any], current: Any) -> bool:
+    """
+    Whether a file has an IPTCDigest and it is the one of its IPTC block
+    (current: CURRENT_DIGEST_TAG). Without a block that is the MD5 of nothing.
+    """
+    return snapshot.get(DIGEST_TAG) is not None and snapshot[DIGEST_TAG] == (current or NO_IPTC_DIGEST)
+
+
 def _block(tag: str) -> str:
     if tag.startswith("XMP-"):
         return "XMP-"
+    if tag.startswith("Photoshop:"):
+        return "Photoshop:"
     return "IPTC:" if tag.startswith("IPTC:") or _is_further_iptc(tag) else "EXIF"
 
 
@@ -1995,6 +2019,7 @@ _XMP_DATE_FORM = re.compile(
 _WRITABLE_FORMS = {
     **{tag: _XMP_DATE_FORM for tag in (_XMP_DTD, *_XMP_DATE_COPIES)},
     **{tag: re.compile(r"^\d+$") for tag in (_SUBSEC_O, _SUBSEC_D)},
+    DIGEST_TAG: re.compile(r"^[0-9a-f]{32}$"),
 }
 
 
@@ -2255,21 +2280,24 @@ def replace_with_side_file(tmp: Path, img_path: Path, mtime_ns: int) -> None:
 def _remove_quietly(path: Path, stale: bool = False) -> bool:
     """Remove a side file if it is there. False (and a warning) if it cannot be removed."""
 
-    def remove() -> None:
-        os.chmod(path, 0o666)
-        path.unlink()
+    def remove(file: Path) -> None:
+        os.chmod(file, 0o666)
+        file.unlink()
 
-    try:
-        if path.exists():
-            _retry_busy(remove)
-            if stale:
-                logger.info(f"Removed '{path.name}', left by an interrupted run (the image itself was not changed by it).")
-        return True
-    except FileNotFoundError:
-        return True
-    except OSError as exc:
-        logger.warning(f"Could not remove '{path}': {exc}")
-        return False
+    # ExifTool's own temporary file, if it was killed while it changed the
+    # side file in place (refresh_digest), goes first.
+    for file in (path.with_name(path.name + "_exiftool_tmp"), path):
+        try:
+            if file.exists():
+                _retry_busy(lambda file=file: remove(file))
+                if stale:
+                    logger.info(f"Removed '{file.name}', left by an interrupted run (the image itself was not changed by it).")
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning(f"Could not remove '{file}': {exc}")
+            return False
+    return True
 
 
 def _drop_entry(record: Dict[str, Any], entry: Dict[str, Any], bpath: Path, format_version: int) -> None:
@@ -2327,12 +2355,14 @@ def _backup_and_apply_locked(
                      f"cannot be read ({exc}).")
         return FAILED
     iptc: List[bytes] = []
-    before = read_tag_snapshot(img_path, timeout, with_hash=True, iptc=iptc)
+    before = read_tag_snapshot(img_path, timeout, with_hash=True, extra=(CURRENT_DIGEST_TAG,), iptc=iptc)
     if before is None:
         logger.error(f"'{img_path.name}' was not changed: its tags could not be read for the backup.")
         return FAILED
     image_hash = before.pop(IMAGE_HASH_KEY, "")
-    if analysed is not None and before != analysed:
+    digest_now = before.pop("@" + CURRENT_DIGEST_TAG, None)
+    refresh = any((field, value) == _NEW_DIGEST for field, _, value, _ in commands)
+    if (analysed is not None and before != analysed) or (refresh and not digest_is_current(before, digest_now)):
         logger.error(
             f"'{img_path.name}' was not changed: another program or another run changed its tags "
             "after this run analysed it. Run again."
@@ -2411,7 +2441,7 @@ def _backup_and_apply_locked(
     if not commands:
         _drop_entry(record, entry, bpath, old_version)
         return UNCHANGED
-    result = apply_exif_commands(img_path, commands, timeout, out_path=tmp)
+    result = apply_exif_commands(img_path, commands, timeout, out_path=tmp, new_digest=refresh)
     ok = bool(result)
     minor, warnings = exiftool_warnings(getattr(result, "stderr", None) or "")
     for line in minor:
@@ -2435,10 +2465,13 @@ def _backup_and_apply_locked(
             problem = f"the structure of its metadata blocks cannot be read ({exc})"
         if problem is None:
             after = read_tag_snapshot(tmp, timeout, with_hash=True, check_shape=False,
-                                      layout=(kind_after, layout_after))
+                                      layout=(kind_after, layout_after), extra=(CURRENT_DIGEST_TAG,))
             if after is None:
                 problem = "its tags cannot be read back exactly"
             else:
+                digest_now = after.pop("@" + CURRENT_DIGEST_TAG, None)
+                if refresh and digest_is_current(after, digest_now):
+                    intended[DIGEST_TAG] = after[DIGEST_TAG]
                 problem = (side_file_image_problem(tmp, image_hash, after.pop(IMAGE_HASH_KEY, ""), pixel_hash)
                            or read_back_problem(intended, after, bool(warnings)))
     if problem:
@@ -2460,6 +2493,16 @@ def _backup_and_apply_locked(
         _remove_quietly(tmp)
         _drop_entry(record, entry, bpath, old_version)
         return UNCHANGED if ok and not problem else FAILED
+    try:
+        if refresh:
+            # The entry said "new" so far: a run killed right after the swap
+            # must find its own value.
+            _save_backup(bpath, record)
+    except OSError as exc:
+        logger.error(f"Could not write backup '{bpath}': {exc}. '{img_path.name}' was not changed.")
+        _remove_quietly(tmp)
+        _drop_entry(record, entry, bpath, old_version)
+        return FAILED
     try:
         replace_with_side_file(tmp, img_path, mtime_ns)
     except OSError as exc:
@@ -3299,17 +3342,37 @@ def keep_mtime(image_path: Path, mtime_ns: int) -> None:
         logger.warning(f"Could not keep the modified date of '{image_path}': {exc}")
 
 
+def refresh_digest(path: Path, timeout: int) -> str:
+    """
+    Make the IPTCDigest of a side file the one of its IPTC block, if it is
+    not. ExifTool's "new" does that in a JPEG; in a TIFF it hashes the block
+    before it pads it to 4 bytes and reads it padded, so the digest it wrote
+    is never current. The value it computes when it reads the file is written
+    then, in a second pass over the side file. Returns ExifTool's stderr.
+    """
+    result = run_exiftool_with_args_file(
+        ["-j", "-G1", "-n", f"-{DIGEST_TAG}", f"-{CURRENT_DIGEST_TAG}", _abs(path)], timeout=timeout)
+    tags = json.loads(result.stdout)[0]
+    current = tags.get(CURRENT_DIGEST_TAG)
+    if not current or tags.get(DIGEST_TAG) == current:
+        return ""
+    return run_exiftool_with_args_file(
+        ["-q", "-P", "-overwrite_original", f"-{DIGEST_TAG}#={current}", _abs(path)], timeout=timeout).stderr
+
+
 def apply_exif_commands(
     image_path: Path,
     commands: List[Tuple[str, str, str, str]],
     timeout: int = 60,
     out_path: Optional[Path] = None,
+    new_digest: bool = False,
 ) -> Optional[subprocess.CompletedProcess]:
     """
     Apply ExifTool commands to an image. Returns ExifTool's result (with its
     stderr: see exiftool_warnings), or None if it failed. With out_path,
     ExifTool writes the new version there and the image is not touched
-    (backup_and_apply checks it before it replaces the image).
+    (backup_and_apply checks it before it replaces the image). new_digest:
+    make its IPTCDigest current as well (refresh_digest).
     """
     if not commands:
         return subprocess.CompletedProcess([], 0, "", "")
@@ -3343,6 +3406,8 @@ def apply_exif_commands(
         result = run_exiftool_with_args_file(args, timeout=timeout)
         if out_path is None:
             keep_mtime(image_path, mtime_ns)
+        elif new_digest and out_path.exists():
+            result.stderr += refresh_digest(out_path, timeout)
         logger.debug(f"ExifTool OK: {image_path}")
         return result
     except subprocess.CalledProcessError as exc:
@@ -3351,7 +3416,7 @@ def apply_exif_commands(
     except subprocess.TimeoutExpired:
         logger.error(f"Timeout writing EXIF to '{image_path}'")
         return None
-    except OSError as exc:
+    except (OSError, ValueError, IndexError) as exc:
         logger.error(f"Failed to write EXIF to '{image_path}': {exc}")
         return None
 
@@ -3422,10 +3487,13 @@ def _print_plain_table(changes: List[Tuple[Path, str, str, str, str]]) -> None:
 # Folder processing
 # ---------------------------------------------------------------------------
 def in_write_order(commands: List[Tuple[str, str, str, str]]) -> List[Tuple[str, str, str, str]]:
-    """The commands block by block: EXIF, XMP, IPTC (its character set first)."""
+    """The commands block by block: EXIF, XMP, IPTC (its character set first), the IPTC digest."""
     def place(command: Tuple[str, str, str, str]) -> int:
         field = command[0]
-        return 3 if field == _IPTC_MARK else 4 if field.startswith("-IPTC:") else 2 if field.startswith("-XMP") else 1
+        for i, start in enumerate((_NEW_DIGEST[0], _IPTC_MARK, "-IPTC:", "-XMP")):
+            if field.startswith(start):
+                return (5, 3, 4, 2)[i]
+        return 1
     return sorted(commands, key=place)
 
 
@@ -3469,9 +3537,10 @@ def analyse_image(
     """
     failed = Analysis(ANALYSIS_FAILED, [], {})
     iptc: List[bytes] = []
-    snapshot = read_tag_snapshot(img_path, options.timeout, extra=tuple(CAMERA_TAGS), iptc=iptc)
+    snapshot = read_tag_snapshot(img_path, options.timeout, extra=(*CAMERA_TAGS, CURRENT_DIGEST_TAG), iptc=iptc)
     if snapshot is None:
         return failed  # read_tag_snapshot said why
+    digest_now = snapshot.get("@" + CURRENT_DIGEST_TAG)
     camera = [t for t in CAMERA_TAGS if "@" + t in snapshot]
     snapshot = {tag: value for tag, value in snapshot.items() if not tag.startswith("@")}
     if camera and not options.include_camera_files:
@@ -3497,7 +3566,11 @@ def analyse_image(
         return failed
     commands += build_exif_commands(metadata, snapshot, tool_added)
     state = iptc_text_state(iptc[0] if iptc else None)
-    commands = in_write_order(commands + iptc_mark_commands(state, commands))
+    commands += iptc_mark_commands(state, commands)
+    if digest_is_current(snapshot, digest_now) and any(c[0].startswith("-IPTC:") for c in commands):
+        # A digest that was not current, or is not there, is left so.
+        commands.append((_NEW_DIGEST[0], snapshot[DIGEST_TAG], _NEW_DIGEST[1], "IPTC digest (kept current)"))
+    commands = in_write_order(commands)
     if commands:
         problem = (iptc_text_problem(state, commands)
                    or restore_problem(snapshot, intended_values(snapshot, commands)))

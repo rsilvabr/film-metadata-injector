@@ -10,6 +10,7 @@ after_edit name only the tags the row is about; everything the script does
 not manage is compared for every row anyway.
 """
 
+import hashlib
 import struct
 import sys
 from pathlib import Path
@@ -101,13 +102,24 @@ def dataset(number: int, value: str) -> bytes:
 # ---------------------------------------------------------------------------
 # Containers
 # ---------------------------------------------------------------------------
+CURRENT = b"current"
+
+
 def build(path: Path, exif: Optional[List[Entry]] = None, xmp: Optional[bytes] = None,
-          iptc: Optional[bytes] = None, make: bool = True, pages: int = 1) -> Path:
+          iptc: Optional[bytes] = None, make: bool = True, pages: int = 1, digest: Optional[bytes] = None,
+          copy: bool = False) -> Path:
     """
     One small image, a JPEG or a TIFF by its extension, with these blocks
     (exif None: no EXIF block). pages: 1, or 3 (main image, reduced copy,
-    mask) as SilverFast writes them; TIFF only.
+    mask) as SilverFast writes them; TIFF only. digest: an IPTCDigest in the
+    Photoshop block (CURRENT: the MD5 of iptc). copy: a TIFF's IPTC block
+    again in its Photoshop block, as Photoshop writes it.
     """
+    if digest == CURRENT:
+        digest = hashlib.md5(iptc or b"").digest()
+    resources = [] if digest is None else [(0x0425, digest)]
+    if iptc is not None and (copy or path.suffix.lower() in (".jpg", ".jpeg")):
+        resources.insert(0, (0x0404, iptc))
     path.parent.mkdir(parents=True, exist_ok=True)
     ifd0 = [MAKE_EPSON] if make else []
     if path.suffix.lower() in (".jpg", ".jpeg"):
@@ -116,10 +128,12 @@ def build(path: Path, exif: Optional[List[Entry]] = None, xmp: Optional[bytes] =
             segments.append((0xE1, exif_app1(ifd0, exif)))
         if xmp is not None:
             segments.append((0xE1, XMP_SIG + xmp))
-        if iptc is not None:
-            segments.append((0xED, PS_SIG + photoshop_block((0x0404, iptc))))
+        if resources:
+            segments.append((0xED, PS_SIG + photoshop_block(*resources)))
         return jpeg_with_segments(path, segments)
     page: Dict[str, Any] = {"ifd": ifd0}
+    if resources:
+        page["irb"] = photoshop_block(*resources)
     for key, value in (("exif", exif), ("xmp", xmp), ("iptc", iptc)):
         if value is not None:
             page[key] = value

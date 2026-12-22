@@ -16,10 +16,11 @@ import sys
 import unicodedata
 import unittest
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shapes  # noqa: E402
 from shapes import exif_dates  # noqa: E402
 from test_dates import DatesCase  # noqa: E402
 from test_restore_backup import HAS_TIFFFILE, raw_value  # noqa: E402
@@ -345,6 +346,126 @@ class TestReadBack(TextCase):
                          "three \u4f0a\u8c46\u6cbc \U0001f39e  $ % @ # \\ \"q\"")
         self.assertEqual(self.restore_here(img.parent)[0], (1, 0, 1))
         self.assert_same_file(before, img, "restore")
+
+
+class TestDigest(TextCase):
+    """The IPTCDigest: current after a run where it was current before, else left as it was."""
+
+    BLOCK = V4 + ds(2, 25, b"one") + ds(2, 90, b"Sendai!!")  # 28 bytes: a TIFF's padding adds nothing
+    FILES = (("a.jpg", {}), ("a.tif", {}), ("a.tif", {"pages": 3}), ("a.tif", {"copy": True}))
+
+    def digests(self, img: Path) -> Tuple[Optional[str], Optional[str]]:
+        """(the digest in the file, the one of its IPTC block as ExifTool reads it)"""
+        snapshot = fmi.read_tag_snapshot(img, extra=(fmi.CURRENT_DIGEST_TAG,))
+        return snapshot.get(fmi.DIGEST_TAG), snapshot.get("@" + fmi.CURRENT_DIGEST_TAG)
+
+    def images(self, **blocks: Any) -> Iterator[Path]:
+        for i, (name, more) in enumerate(self.FILES):
+            if name.endswith("jpg") or HAS_TIFFFILE:
+                with self.subTest(name, **more):
+                    yield self.roll(name, f"r{i}", **{"iptc": self.BLOCK, **blocks, **more})
+
+    def test_current_stays_current(self) -> None:  # G1
+        for img in self.images(digest=shapes.CURRENT):
+            before = self.dump(img)
+            old, now = self.digests(img)
+            self.assertEqual(old, now)
+            for film in (GOLD, PORTRA):
+                self.assertEqual(self.run_here(img.parent, film=film)[0], (1, 0, 0))
+                new, now = self.digests(img)
+                self.assertEqual(new, now)
+                self.assertNotEqual(new, old)
+                self.assertEqual(self.run_here(img.parent, film=film)[0], (0, 0, 0))
+            self.assertEqual([p.name for p in img.parent.iterdir()], [img.name])
+            self.assertEqual(self.restore_here(img.parent)[0], (1, 0, 1))
+            self.assert_same_file(before, img, "restore")
+            self.assertEqual(self.digests(img), (old, old))
+
+    def test_digest_of_nothing(self) -> None:  # G2: SilverFast's
+        for img in self.images(iptc=None, digest=shapes.CURRENT):
+            before = self.dump(img)
+            self.assertEqual(self.digests(img)[0], fmi.NO_IPTC_DIGEST)
+            self.assertEqual(self.run_here(img.parent, film=GOLD)[0], (1, 0, 0))
+            new, now = self.digests(img)
+            self.assertEqual(new, now)
+            self.assertEqual(self.run_here(img.parent, film=GOLD)[0], (0, 0, 0))
+            self.assertEqual(self.restore_here(img.parent)[0], (1, 0, 1))
+            self.assert_same_file(before, img, "restore")
+            self.assertEqual(self.digests(img)[0], fmi.NO_IPTC_DIGEST)
+
+    def test_absent_or_stale_is_left(self) -> None:  # G0, G3
+        for digest in (None, b"\0" * 16, b"0123456789abcdef"):
+            for img in self.images(digest=digest):
+                self.assertEqual(self.run_here(img.parent, film=GOLD)[0], (1, 0, 0))
+                self.assertEqual(self.digests(img)[0], digest and digest.hex())
+                shutil.rmtree(img.parent)
+                shutil.rmtree(self.backups)
+
+    def test_no_iptc_change_leaves_the_digest(self) -> None:
+        for img in self.images(digest=shapes.CURRENT):
+            old = self.digests(img)
+            self.assertEqual(self.run_here(img.parent, iso="200")[0], (1, 0, 0))
+            self.assertEqual(self.digests(img), old)
+
+    def second_pass(self, action: Callable[[Path], None]) -> Any:
+        """Something happens when ExifTool is about to write a side file in place."""
+        real = fmi.run_exiftool_with_args_file
+
+        def run(args: Any, timeout: int = 60) -> Any:
+            if "-overwrite_original" in args and str(args[-1]).endswith(fmi.WRITE_TMP_SUFFIX):
+                action(Path(args[-1]))
+            return real(args, timeout=timeout)
+
+        return mock.patch.object(fmi, "run_exiftool_with_args_file", run)
+
+    @unittest.skipUnless(HAS_TIFFFILE, "tifffile not installed")
+    def test_killed_in_the_second_pass(self) -> None:  # S3
+        class Killed(BaseException):
+            pass
+
+        def kill(tmp: Path) -> None:
+            tmp.with_name(tmp.name + "_exiftool_tmp").write_bytes(b"half a file")
+            raise Killed
+
+        img = self.roll("a.tif", iptc=self.BLOCK, digest=shapes.CURRENT)
+        raw, before = img.read_bytes(), self.dump(img)
+        with self.second_pass(kill), self.assertRaises(Killed):
+            self.run_here(img.parent, film=GOLD)
+        self.assertEqual(img.read_bytes(), raw)
+        self.assertEqual(len(list(img.parent.iterdir())), 3, "the image, the side file, ExifTool's own")
+        self.assertEqual(self.run_here(img.parent, film=GOLD)[0], (1, 0, 0))
+        self.assertEqual([p.name for p in img.parent.iterdir()], ["a.tif"])
+        self.assertEqual(*self.digests(img))
+        self.assertEqual(self.restore_here(img.parent)[0], (1, 0, 1))
+        self.assert_same_file(before, img, "restore")
+
+    def test_killed_right_after_the_swap(self) -> None:
+        """The entry must already hold the digest that was written, or the restore would not know it."""
+        for img in self.images(digest=shapes.CURRENT):
+            before = self.dump(img)
+            real, saves = fmi._save_backup, []
+
+            def save(path: Path, record: Any) -> None:
+                saves.append(1)
+                if len(saves) < 3:
+                    real(path, record)
+
+            with mock.patch.object(fmi, "_save_backup", save):
+                self.assertEqual(self.run_here(img.parent, film=GOLD)[0], (1, 0, 0))
+            self.assertEqual(len(saves), 3)
+            self.assertIn('"pending"', fmi.backup_path_for(img, self.backups).read_text(encoding="utf-8"))
+            counts, log = self.restore_here(img.parent)
+            self.assertEqual(counts, (1, 0, 1), log)
+            self.assert_same_file(before, img, "restore")
+
+    @unittest.skipUnless(HAS_TIFFFILE, "tifffile not installed")
+    def test_digest_that_cannot_be_made_current_leaves_the_image(self) -> None:
+        img = self.roll("a.tif", iptc=self.BLOCK, digest=shapes.CURRENT)
+        raw = img.read_bytes()
+        with mock.patch.object(fmi, "refresh_digest", lambda path, timeout: ""):
+            counts, log = self.run_here(img.parent, film=GOLD)
+        self.assertEqual((counts, img.read_bytes()), ((0, 1, 0), raw))
+        self.assertIn("Photoshop:IPTCDigest does not read back", log)
 
 
 def _charset_test(name: str, file_name: str) -> Any:
