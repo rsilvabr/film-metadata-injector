@@ -527,7 +527,7 @@ class TestBackupVersion(DatesCase):  # S7
         self.apply(img.parent, "date=2023-03-08\n")
         self.assertEqual(self.tags(img, DTO, CREATE, shapes.SUB_O, XMP_DTO),
                          ["2023:03:08 00:00:00", SCANNED, None, "2023:03:08 00:00:00"])
-        self.assertEqual(self.record(img)["format_version"], 4)
+        self.assertEqual(self.record(img)["format_version"], fmi.BACKUP_FORMAT_VERSION)
         self.assertEqual(self.restore(img.parent).returncode, 0)
         self.assert_same_file(before, img, "restore of a record begun by dev1")
 

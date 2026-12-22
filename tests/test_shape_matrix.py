@@ -34,7 +34,7 @@ MANAGED = {
     "IFD0:Make", "IFD0:Model", "ExifIFD:ISO", "ExifIFD:LensModel", "ExifIFD:UserComment", "IPTC:Keywords",
     "XMP-dc:Subject", shapes.DTO, shapes.CREATE, shapes.SUB_O, shapes.OFF_O, shapes.SUB_D, shapes.OFF_D,
     shapes.XMP_DTD, shapes.XMP_DTO, shapes.XMP_CREATED, *fmi.SIDE_EFFECT_TAGS,
-    "IPTC:CodedCharacterSet", shapes.IPTC_DATE, "Photoshop:IPTCDigest",
+    "IPTC:CodedCharacterSet", shapes.IPTC_DATE, "Photoshop:IPTCDigest", *(t for tags in shapes.FIELDS.values() for t in tags),
 }
 MANAGED |= {t.replace("IPTC:", "IPTC2:") for t in MANAGED}  # a TIFF's copy of its IPTC block
 # The resolution comes from the JFIF header. What ExifTool invents (ExifVersion, ColorSpace...) is kept out (round 5).
@@ -168,9 +168,22 @@ class TestShapeMatrix(MatrixCase):
     """One test per row and container: test_<row>__<container>."""
 
 
-def _row_test(name: str, container: str) -> Callable[[MatrixCase], None]:
+class TestShapeMatrixWithNewFields(MatrixCase):
+    """The same rows, with the roll, lab number, headline, author and copyright in the metadata file too (round 5)."""
+
+
+def _with_new_fields(row: shapes.Row) -> shapes.Row:
+    # Text that is not ASCII refuses a file whose IPTC block cannot hold it; test_new_fields.py has that case.
+    ascii_only = fmi.iptc_text_state(row.blocks.get("iptc")) == fmi.IPTC_OTHER
+    (ini, after), (edited, after_edit) = (shapes.new_fields(ascii_only, e) for e in (False, True))
+    return row._replace(ini=row.ini + ini, edited=row.edited + edited, after={**row.after, **after},
+                        after_edit={**row.after_edit, **after_edit})
+
+
+def _row_test(name: str, container: str, new_fields: bool = False) -> Callable[[MatrixCase], None]:
     def test(self: MatrixCase) -> None:
         row = shapes.ROWS[name]
+        row = _with_new_fields(row) if new_fields else row
         file_name, pages = shapes.CONTAINERS[container]
         if file_name.endswith(".tif") and not HAS_TIFFFILE:
             self.skipTest("tifffile not installed (a TIFF is written only with its pixel identity)")
@@ -206,6 +219,8 @@ def _refused_test(name: str) -> Callable[[MatrixCase], None]:
 for _name, _row in shapes.ROWS.items():
     for _container in _row.containers:
         setattr(TestShapeMatrix, f"test_{_name}__{_container}", _row_test(_name, _container))
+        if not _name.startswith("A1") and not _row.refused:
+            setattr(TestShapeMatrixWithNewFields, f"test_new_{_name}__{_container}", _row_test(_name, _container, True))
 for _name in shapes.REFUSED_SHAPES:
     setattr(TestShapeMatrix, f"test_{_name}", _refused_test(_name))
 

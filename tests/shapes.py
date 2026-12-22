@@ -14,7 +14,7 @@ import hashlib
 import struct
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_restore_backup import (  # noqa: E402
@@ -143,6 +143,19 @@ IPTC_BLOCKS: Dict[str, Tuple[Optional[bytes], str, bool]] = {
 }
 
 
+def xmp_with(body: str) -> bytes:
+    """An XMP packet with these elements (dc, photoshop)."""
+    return (
+        "<?xpacket begin='\ufeff' id='W5M0MpCehiHzreSzNTczkc9d'?><x:xmpmeta xmlns:x='adobe:ns:meta/' x:xmptk='TK'>"
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' "
+        "xmlns:dc='http://purl.org/dc/elements/1.1/' xmlns:photoshop='http://ns.adobe.com/photoshop/1.0/'>"
+        f"{body}</rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end='w'?>").encode()
+
+
+def xmp_rights(text: str, language: str = "x-default") -> bytes:
+    return xmp_with(f"<dc:rights><rdf:Alt><rdf:li xml:lang='{language}'>{text}</rdf:li></rdf:Alt></dc:rights>")
+
+
 def xmp_subjects(*words: str) -> bytes:
     items = "".join(f"<rdf:li>{word}</rdf:li>" for word in words)
     return xmp_packet("@").replace(b"<rdf:li>@</rdf:li>", items.encode("utf-8"))
@@ -156,7 +169,7 @@ CURRENT = b"current"
 
 def build(path: Path, exif: Optional[List[Entry]] = None, xmp: Optional[bytes] = None,
           iptc: Optional[bytes] = None, make: Union[bool, str] = True, pages: int = 1, digest: Optional[bytes] = None,
-          copy: bool = False, endian: str = "<", ifd0_only: bool = False) -> Path:
+          copy: bool = False, endian: str = "<", ifd0_only: bool = False, more_ifd0: Sequence[Entry] = ()) -> Path:
     """
     One small image, a JPEG or a TIFF by its extension, with these blocks
     (exif None: no EXIF block). pages: 1, or 3 (main image, reduced copy,
@@ -164,7 +177,8 @@ def build(path: Path, exif: Optional[List[Entry]] = None, xmp: Optional[bytes] =
     Photoshop block (CURRENT: the MD5 of iptc). copy: a TIFF's IPTC block
     again in its Photoshop block, as Photoshop writes it. endian: "<" or ">"
     (TIFF only; then give no SHORT or LONG entries). ifd0_only: a JPEG's EXIF
-    segment without an ExifIFD.
+    segment without an ExifIFD. more_ifd0: further entries of IFD0, after the
+    Make.
     """
     if digest == CURRENT:
         digest = hashlib.md5(iptc or b"").digest()
@@ -173,6 +187,7 @@ def build(path: Path, exif: Optional[List[Entry]] = None, xmp: Optional[bytes] =
         resources.insert(0, (0x0404, iptc))
     path.parent.mkdir(parents=True, exist_ok=True)
     ifd0 = [text_entry(0x010F, make)] if isinstance(make, str) else [MAKE_EPSON] if make else []
+    ifd0 = [*ifd0, *more_ifd0]
     if path.suffix.lower() in (".jpg", ".jpeg"):
         segments = []
         if ifd0_only:
@@ -373,6 +388,60 @@ ROWS.update({
         {"exif": [*exif_dates(), (0x9286, 7, b"ASCII\0\0\0Bought at the market")]},
         after={DTO: V, COMMENT: "Bought at the market"}, after_edit={DTO: V2, COMMENT: "Bought at the market"},
         says="its UserComment is not from this tool"),
+})
+
+# --- the fields of round 5 (invented names). NEW_INI and NEW_EDITED go to the end of any row's metadata files.
+ARTIST, CREATOR, BYLINE = "IFD0:Artist", "XMP-dc:Creator", "IPTC:By-line"
+COPYRIGHT, RIGHTS, NOTICE = "IFD0:Copyright", "XMP-dc:Rights", "IPTC:CopyrightNotice"
+XMP_HEADLINE, IPTC_HEADLINE = "XMP-photoshop:Headline", "IPTC:Headline"
+XMP_JOB, IPTC_JOB = "XMP-photoshop:TransmissionReference", "IPTC:OriginalTransmissionReference"
+FIELDS = {"author": (ARTIST, CREATOR, BYLINE), "copyright": (COPYRIGHT, RIGHTS, NOTICE),
+          "headline": (XMP_HEADLINE, IPTC_HEADLINE), "roll": (XMP_JOB, IPTC_JOB)}
+
+
+def new_fields(ascii_only: bool, edited: bool) -> Tuple[str, Dict[str, Any]]:
+    """The lines for a metadata file with every field of round 5, and what the tags must then hold."""
+    if edited:
+        texts = {"author": "A. Exemplo", "copyright": "(c) 2026 A. Exemplo", "headline": "Sendai", "roll": "125-126"}
+    else:
+        texts = {"author": "Ana Exemplo", "copyright": "\u00a9 2026 Ana Exemplo", "headline": "\u91d1\u6ca2\u65c5\u884c <&> x",
+                 "roll": "23"}
+        if ascii_only:
+            texts.update(copyright="(c) 2026 Ana Exemplo", headline="Kanazawa <&> x")
+    ini = "lab_no=1005\n" + "".join(f"{key}={text}\n" for key, text in texts.items())
+    held = {**texts, "roll": "Roll 0125-0126" if edited else "Roll 0023"}
+    return ini, {tag: held[key] for key, tags in FIELDS.items() for tag in tags}
+
+
+def _left(key: str, blocks: Dict[str, Any], held: Dict[str, Optional[str]], **more: Any) -> Row:
+    """A row where another program's text keeps one field out; the other three are written."""
+    steps = {}
+    for step, edited, date in (("after", False, V), ("after_edit", True, V2)):
+        steps[step] = {**new_fields(False, edited)[1], DTO: date, **{tag: held.get(tag) for tag in FIELDS[key]}, **{
+            t: v for t, v in held.items() if t not in FIELDS[key]}}
+    return Row({"exif": exif_dates(), **blocks}, **steps, ini=INI + new_fields(False, False)[0],
+               edited=EDITED + new_fields(False, True)[0], says=f"its {key} is not from this tool", **more)
+
+
+_same = new_fields(False, False)
+ROWS.update({
+    "A1_copyright_in_the_exif": _left("copyright", {"more_ifd0": [text_entry(0x8298, "(c) 2019 Lab")]},
+                                      {COPYRIGHT: "(c) 2019 Lab"}),
+    "A1_copyright_in_another_language": _left("copyright", {"xmp": xmp_rights("Direitos", "pt-BR")},
+                                              {"XMP-dc:Rights-pt-BR": "Direitos"}),
+    "A1_copyright_in_the_xmp": _left("copyright", {"xmp": xmp_rights("Lab")}, {RIGHTS: "Lab"}),
+    "A1_author_in_the_iptc": _left("author", {"iptc": UTF8_MARK + V4 + ds(2, 80, "Jos\u00e9".encode()) + ds(2, 80, b"Second")},
+                                   {BYLINE: ["Jos\u00e9", "Second"]}),
+    "A1_headline_in_the_iptc": _left("headline", {"iptc": V4 + ds(2, 105, b"Theirs"), "digest": CURRENT},
+                                     {IPTC_HEADLINE: "Theirs"}),
+    "A1_roll_in_the_xmp": _left("roll", {"xmp": xmp_with(
+        "<photoshop:TransmissionReference>Job 5</photoshop:TransmissionReference>")}, {XMP_JOB: "Job 5"}),
+    "A1_blank_fields_are_filled": Row(
+        {"exif": exif_dates(), "more_ifd0": [text_entry(0x013B, "   "), text_entry(0x8298, "")],
+         "iptc": V4 + ds(2, 80, b"") + ds(2, 105, b"  "),
+         "xmp": xmp_with("<photoshop:Headline></photoshop:Headline>")},
+        after={DTO: V, **_same[1]}, after_edit={DTO: V2, **new_fields(False, True)[1]},
+        ini=INI + _same[0], edited=EDITED + new_fields(False, True)[0]),
 })
 
 # C6: shapes refused before anything is written; the dry run says so too.

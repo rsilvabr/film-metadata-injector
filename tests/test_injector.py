@@ -373,7 +373,7 @@ class TestMenu(unittest.TestCase):
         folder.mkdir()
         (folder / "film-metadata.yaml").write_text("camera_make: OLD\n", encoding="utf-8")
 
-        answers = iter(["y", "ini", "Nikon"] + [""] * 9 + ["n"])
+        answers = iter(["y", "ini", "Nikon"] + [""] * (len(menu.FIELDS) - 1) + ["n"])
         originals = (menu.ask, menu.ask_yes_no, menu.ask_choice, menu.pause)
         menu.ask = lambda p, d=None: next(answers)
         menu.ask_yes_no = lambda p, d=True: next(answers) in ("y", "yes")

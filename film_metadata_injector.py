@@ -122,16 +122,17 @@ __version__ = "1.1.0-dev4"
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".tif", ".tiff"}
 METADATA_FILENAMES = ["film-metadata.yaml", "film-metadata.yml", "film-metadata.ini"]
 
-# Backups (format 2 to 4, since 1.1.0): one small JSON per image, holding only
+# Backups (format 2 to 5, since 1.1.0): one small JSON per image, holding only
 # the tags this script manages, stored OUTSIDE the photo library under a single
 # root that mirrors the image's path:
 #   <backup root>\D\2017\170401_Film4\05000001.jpg.fmi-backup.json
 BACKUP_SUFFIX = ".fmi-backup.json"
 BACKUP_FORMAT = "film-metadata-injector-backup"
 # 2: 1.1.0-dev1. 3: 1.1.0-dev2, which manages more date tags. 4: 1.1.0-dev3,
-# which manages more IPTC tags (see _first_format). An older file is read as
-# it is, and saved as 4 when it gets a new entry.
-BACKUP_FORMAT_VERSION = 4
+# which manages more IPTC tags. 5: 1.1.0-dev5, with the author, the copyright,
+# the headline and the roll number (see _first_format). An older file is read
+# as it is, and saved as 5 when it gets a new entry.
+BACKUP_FORMAT_VERSION = 5
 DEFAULT_BACKUP_ROOT = Path.home() / "film-metadata-injector-backups"
 
 # Format 1 (v1.0.0): a full metadata dump per image inside the roll folder.
@@ -153,6 +154,12 @@ MANAGED_TAGS: Dict[str, str] = {
     "EXIF:SubSecTimeDigitized": "-EXIF:SubSecTimeDigitized=",
     "EXIF:OffsetTimeDigitized": "-EXIF:OffsetTimeDigitized=",
     "EXIF:UserComment": "-EXIF:UserComment=",
+    "EXIF:Artist": "-EXIF:Artist=",
+    "EXIF:Copyright": "-EXIF:Copyright=",
+    "IPTC:By-line": "-IPTC:By-line=",
+    "IPTC:CopyrightNotice": "-IPTC:CopyrightNotice=",
+    "IPTC:Headline": "-IPTC:Headline=",
+    "IPTC:OriginalTransmissionReference": "-IPTC:OriginalTransmissionReference=",
     "IPTC:CodedCharacterSet": "-IPTC:CodedCharacterSet=",
     "IPTC:DateCreated": "-IPTC:DateCreated=",
     "IPTC:Keywords": "-IPTC:Keywords=",
@@ -161,6 +168,10 @@ MANAGED_TAGS: Dict[str, str] = {
     "XMP:DateTimeDigitized": "-XMP-exif:DateTimeDigitized=",
     "XMP:DateTimeOriginal": "-XMP-exif:DateTimeOriginal=",
     "XMP:DateCreated": "-XMP-photoshop:DateCreated=",
+    "XMP:Creator": "-XMP-dc:Creator=",
+    "XMP:Rights": "-XMP-dc:Rights-x-default=",
+    "XMP:Headline": "-XMP-photoshop:Headline=",
+    "XMP:TransmissionReference": "-XMP-photoshop:TransmissionReference=",
 }
 
 # What the backup and the restore read: the managed tags in every group they
@@ -189,6 +200,16 @@ SNAPSHOT_READ_ARGS: List[str] = [
     "-IPTC:ApplicationRecordVersion",
     "-IPTC:EnvelopeRecordVersion",
     "-Photoshop:IPTCDigest",
+    "-EXIF:Artist",
+    "-EXIF:Copyright",
+    "-IPTC:By-line",
+    "-IPTC:CopyrightNotice",
+    "-IPTC:Headline",
+    "-IPTC:OriginalTransmissionReference",
+    "-XMP-dc:Creator",
+    "-XMP-dc:Rights*",  # with its other languages (Rights-pt-BR...)
+    "-XMP-photoshop:Headline",
+    "-XMP-photoshop:TransmissionReference",
 ]
 
 _TAGS_SINCE_FORMAT_3 = re.compile(
@@ -196,6 +217,11 @@ _TAGS_SINCE_FORMAT_3 = re.compile(
     r"|^XMP-exif:DateTimeOriginal$|^XMP-photoshop:DateCreated$"
 )
 _TAGS_SINCE_FORMAT_4 = re.compile(r"^IPTC\d*:(CodedCharacterSet|DateCreated)$|^Photoshop:IPTCDigest$")
+_TAGS_SINCE_FORMAT_5 = re.compile(
+    r"^(?!XMP-|IPTC).*:(Artist|Copyright)$"
+    r"|^IPTC\d*:(By-line|CopyrightNotice|Headline|OriginalTransmissionReference)$"
+    r"|^XMP-dc:(Creator|Rights(-.+)?)$|^XMP-photoshop:(Headline|TransmissionReference)$"
+)
 
 
 def _first_format(tag: str) -> int:
@@ -203,7 +229,10 @@ def _first_format(tag: str) -> int:
     The backup format that first reads this tag of the list above. An older
     backup never holds it: not finding it there says nothing about the file.
     """
-    return 4 if _TAGS_SINCE_FORMAT_4.match(tag) else 3 if _TAGS_SINCE_FORMAT_3.match(tag) else 2
+    for version, tags in ((5, _TAGS_SINCE_FORMAT_5), (4, _TAGS_SINCE_FORMAT_4), (3, _TAGS_SINCE_FORMAT_3)):
+        if tags.match(tag):
+            return version
+    return 2
 
 
 # Read together with the snapshot but never written nor stored: a file that
@@ -216,6 +245,10 @@ CAMERA_TAGS: List[str] = ["ExifIFD:ExposureTime", "ExifIFD:FNumber"]
 # (read like the tags above).
 DIGEST_TAG, CURRENT_DIGEST_TAG = "Photoshop:IPTCDigest", "File:CurrentIPTCDigest"
 NO_IPTC_DIGEST = hashlib.md5(b"").hexdigest()
+
+# dc:rights: the text in the default language, and the ExifTool name that
+# writes or deletes it without the other languages.
+_RIGHTS, _RIGHTS_FIELD = "XMP-dc:Rights", "-XMP-dc:Rights-x-default"
 
 # The side-effect tags above (family-1 name -> the block they belong to).
 # ExifTool sets them by itself when it rewrites XMP or IPTC: XMPToolkit gets
@@ -504,6 +537,11 @@ INI_KEYS: Dict[str, Key] = {
     "dev": Key(no_bar=True),
     "scan_date": Key("date"),
     "notes": Key(),
+    "roll": Key(limit=32, no_bar=True),
+    "lab_no": Key(no_bar=True),
+    "headline": Key(limit=256),
+    "author": Key(limit=32),
+    "copyright": Key(limit=128),
 }
 DATE_PRECISIONS = ("roll", "exact", "unknown")
 
@@ -542,9 +580,10 @@ def metadata_problem(metadata: Dict[str, Any]) -> Optional[str]:
             continue
         if any(unicodedata.category(ch) == "Cc" and ch != "\t" for ch in text):
             problems.append(f"{name} has a control character ({text!r})")
-        size = len(text.encode("utf-8", "replace"))
+        written = roll_reference(text) if name == "roll" else text
+        size = len(written.encode("utf-8", "replace"))
         if key.limit and size > key.limit:
-            problems.append(f"{name} is {size} bytes long ({text!r}); its IPTC field holds {key.limit} "
+            problems.append(f"{name} is {size} bytes long ({written!r}); its IPTC field holds {key.limit} "
                             "(a Japanese character takes 3)")
         if key.no_bar and "|" in text:
             problems.append(f"{name} has a '|' ({text!r}), which separates the fields of the UserComment")
@@ -621,6 +660,26 @@ def parse_yaml(path: Path) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise MetadataParseError("it is not a list of `key: value` lines")
     return validate_metadata(list(data.items()))
+
+
+def read_copyright(photo: Path, timeout: int = 60) -> str:
+    """The text of the EXIF Copyright of a photo (--copyright-from). Raises ValueError (saying why) if it has none."""
+    try:
+        result = run_exiftool_with_args_file(["-j", "-n", "-b", "-G1", "-IFD0:Copyright", _abs(photo)], timeout=timeout)
+        value = str(json.loads(result.stdout)[0].get("IFD0:Copyright") or "")
+    except (OSError, ValueError, LookupError, subprocess.SubprocessError) as exc:
+        detail = (getattr(exc, "stderr", None) or "").strip()
+        raise ValueError(f"'{photo}' cannot be read ({detail or exc})")
+    if not value.strip():
+        raise ValueError(f"'{photo}' has no EXIF Copyright")
+    if value.startswith("base64:"):
+        raise ValueError(f"the EXIF Copyright of '{photo}' is not UTF-8 text")
+    return value
+
+
+def with_defaults(metadata: Dict[str, Any], defaults: Dict[str, str]) -> Dict[str, Any]:
+    """The metadata of a folder, with the author and copyright of the command line where the file has none."""
+    return {**metadata, **{key: value for key, value in defaults.items() if value and not _text(metadata.get(key)).strip()}}
 
 
 def ini_value(text: str) -> str:
@@ -730,7 +789,10 @@ def keyword_commands(
     return commands
 
 
-_COMMENT_FIELDS = ("Film", "Scanner", "Dev", "Notes")
+# The fields of the UserComment, in their order, and the keys they come from
+# (the scanner comes from the file). Roll and Lab are new in 1.1.0-dev5.
+_COMMENT_FIELDS = ("Roll", "Film", "Scanner", "Dev", "Lab", "Notes")
+_COMMENT_KEYS = {"Roll": "roll", "Film": "film", "Dev": "dev", "Lab": "lab_no", "Notes": "notes"}
 
 
 def parse_own_usercomment(text: str) -> Optional[Dict[str, str]]:
@@ -738,7 +800,9 @@ def parse_own_usercomment(text: str) -> Optional[Dict[str, str]]:
     The fields of a UserComment that this tool wrote, or None if the text is
     not in its form: "Name: value" for some of _COMMENT_FIELDS, in this order,
     joined by " | ". Notes takes everything after it, so "Scanner:" or " | "
-    in the notes is only text.
+    in the notes is only text. "Roll: 12" alone could be anybody's note: a
+    text with none of the other fields is not taken for this tool's (its own
+    are still known from the backup).
     """
     fields: Dict[str, str] = {}
     names = _COMMENT_FIELDS
@@ -751,7 +815,9 @@ def parse_own_usercomment(text: str) -> Optional[Dict[str, str]]:
         rest = rest[len(name) + 2:]
         cut = min((rest.index(f" | {n}: ") for n in names if f" | {n}: " in rest), default=None)
         fields[name], rest = (rest, None) if cut is None else (rest[:cut], rest[cut + 3:])
-    return None if "|" in fields.get("Film", "") else fields
+    if "|" in fields.get("Film", "") or not set(fields) - {"Roll", "Lab"}:
+        return None
+    return fields
 
 
 def usercomment_commands(
@@ -765,8 +831,8 @@ def usercomment_commands(
     v100: Optional[Dict[str, Any]] = None,
 ) -> List[Tuple[str, str, str, str]]:
     """
-    The UserComment of one image: film, scanner, development and notes in one
-    text (see parse_own_usercomment), built again at every run from the
+    The UserComment of one image: roll, film, scanner, development, lab
+    number and notes in one text (see parse_own_usercomment), built again at every run from the
     metadata file. The scanner is the one the comment already names, else the
     Make and Model that the camera of the metadata file replaces
     (camera_changes: in this run) or replaced. v100: the Make and Model from
@@ -781,8 +847,9 @@ def usercomment_commands(
     if not scanner and (camera_changes or "IFD0:Make" in own or "IFD0:Model" in own):
         first = v100 if v100 is not None and fields is not None else {**snapshot, **own}
         scanner = " ".join(_shown(first.get(t)) for t in ("IFD0:Make", "IFD0:Model")).strip()
-    values = (_text(metadata.get("film")), scanner, _text(metadata.get("dev")), _text(metadata.get("notes")))
-    wanted = " | ".join(f"{field}: {value}" for field, value in zip(_COMMENT_FIELDS, values) if value)
+    values = {field: _text(metadata.get(key)) for field, key in _COMMENT_KEYS.items()}
+    values["Scanner"] = scanner
+    wanted = " | ".join(f"{field}: {values[field]}" for field in _COMMENT_FIELDS if values[field])
     if not wanted or wanted == present:
         return []
     blank = present is None or (isinstance(present, str) and not present.strip(" \0\t\r\n"))
@@ -793,6 +860,73 @@ def usercomment_commands(
         )
         return []
     return [("-EXIF:UserComment", _shown(present), wanted, "comprehensive metadata")]
+
+
+def roll_reference(roll: Any) -> str:
+    """
+    A roll number as the job identifier holds it: "Roll 0023" for 23,
+    "Roll 0125-0126" for 125-126 (so that they sort), any other text as it is.
+    """
+    text = _text(roll).strip()
+    if re.match(r"^\d+(-\d+)*$", text, re.ASCII):
+        text = "-".join(part.zfill(4) for part in text.split("-"))
+    return f"Roll {text}" if text else ""
+
+
+# The keys that go into tags of their own: key -> (tag, the command that
+# writes it). dc:rights has one text per language; only the default is ours.
+TEXT_FIELDS: Dict[str, Tuple[Tuple[str, str], ...]] = {
+    "roll": (("XMP-photoshop:TransmissionReference", "-XMP-photoshop:TransmissionReference"),
+             ("IPTC:OriginalTransmissionReference", "-IPTC:OriginalTransmissionReference")),
+    "headline": (("XMP-photoshop:Headline", "-XMP-photoshop:Headline"), ("IPTC:Headline", "-IPTC:Headline")),
+    "author": (("IFD0:Artist", "-IFD0:Artist"), ("XMP-dc:Creator", "-XMP-dc:Creator"),
+               ("IPTC:By-line", "-IPTC:By-line")),
+    "copyright": (("IFD0:Copyright", "-IFD0:Copyright"), (_RIGHTS, _RIGHTS_FIELD),
+                  ("IPTC:CopyrightNotice", "-IPTC:CopyrightNotice")),
+}
+
+
+def is_none(value: Any) -> bool:
+    """author=none, copyright=none: this folder is left out of the one on the command line."""
+    return _text(value).strip().lower() == "none"
+
+
+def _is_blank_text(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip(" \0\t\r\n"))
+
+
+def text_field_commands(
+    metadata: Dict[str, Any], snapshot: Dict[str, Any], own: Dict[str, Any], name: str
+) -> List[Tuple[str, str, str, str]]:
+    """
+    The commands for the roll, headline, author and copyright of one image.
+    A field goes into all of its tags (EXIF, XMP, IPTC) with the same text,
+    if each of them is blank, already has that text, or has one this tool
+    wrote (own). If one of them has another program's text, the whole field
+    is left, with a warning: half of it would make the file contradict itself.
+    """
+    commands: List[Tuple[str, str, str, str]] = []
+    for key, places in TEXT_FIELDS.items():
+        text = roll_reference(metadata.get(key)) if key == "roll" else _text(metadata.get(key))
+        if key in ("author", "copyright") and is_none(text):
+            if any(tag in own for tag, _ in places):
+                logger.info(f"{name}: {key}=none, but an earlier run wrote one; it stays (--restore takes it out).")
+            continue
+        if not text.strip():
+            continue
+        foreign = [tag for tag, _ in places
+                   if not _is_blank_text(snapshot.get(tag)) and snapshot[tag] != text and tag not in own]
+        if key == "copyright":
+            foreign += [tag for tag in snapshot if tag.startswith(_RIGHTS + "-")]
+        if foreign:
+            logger.warning(
+                f"{name}: its {key} is not from this tool, or was changed since ("
+                + ", ".join(f"{tag} {_shown(snapshot[tag])[:80]!r}" for tag in foreign)
+                + "); left as it is, the one of the metadata file or the command line is not written."
+            )
+            continue
+        commands += [(field, _shown(snapshot.get(tag)), text, key) for tag, field in places if snapshot.get(tag) != text]
+    return commands
 
 
 def v100_camera(img_path: Path) -> Optional[Dict[str, Any]]:
@@ -877,6 +1011,7 @@ def build_exif_commands(
                                      make_will_change or model_will_change or model_goes, replace_usercomment, name,
                                      v100)
     commands += keyword_commands(snapshot, _text(metadata.get("film")), tool_added or {})
+    commands += text_field_commands(metadata, snapshot, own or {}, name)
     return commands
 
 
@@ -1353,8 +1488,15 @@ def iptc_mark_commands(state: str, commands: List[Tuple[str, str, str, str]]) ->
     return []
 
 
+# The IPTC tags that hold this tool's text, with their record and number in the block.
+_IPTC_TEXT = {
+    IPTC_KEYWORDS_TAG: (2, 25), "IPTC:By-line": (2, 80), "IPTC:OriginalTransmissionReference": (2, 103),
+    "IPTC:Headline": (2, 105), "IPTC:CopyrightNotice": (2, 116),
+}
+
+
 def _writes_iptc_text(field: str) -> bool:
-    return field.startswith("-IPTC:Keywords") and not field.endswith("-=")
+    return field[1:].rstrip("+=") in _IPTC_TEXT and not field.endswith("-=")
 
 
 def iptc_text_problem(state: str, commands: List[Tuple[str, str, str, str]]) -> Optional[str]:
@@ -2243,7 +2385,7 @@ def _valid_tags(tags: Any) -> bool:
 
 
 def _load_backup(path: Path) -> Optional[Dict[str, Any]]:
-    """Read a backup of format 2 to 4. None if there is none; BackupError if it is unusable."""
+    """Read a backup of format 2 to 5. None if there is none; BackupError if it is unusable."""
     if not path.exists():
         return None
     try:
@@ -2395,6 +2537,7 @@ _COMMAND_TARGETS: Dict[str, str] = {
     "-XMP-photoshop:DateCreated": "XMP-photoshop:DateCreated",
     _IPTC_MARK: IPTC_MARK_TAG,
     _NEW_DIGEST[0]: DIGEST_TAG,
+    **{field: tag for places in TEXT_FIELDS.values() for tag, field in places},
     "-IPTC:DateCreated": _IPTC_DATE,
     "-IPTC:Keywords=": "IPTC:Keywords",
     "-IPTC:Keywords+=": "IPTC:Keywords",
@@ -3359,6 +3502,7 @@ def _restore_args(
     args = ["-q", "-P"] + (["-o", exiftool_out_name(out_path)] if out_path is not None else ["-overwrite_original"])
 
     def add(tag: str, item: Any, raw: bool) -> None:
+        tag = _RIGHTS_FIELD[1:] if tag == _RIGHTS else tag  # not the other languages
         if isinstance(item, dict):
             args.append(f"-{tag}#<={value_file(base64.b64decode(item['base64']))}")
         elif _needs_value_file(item):
@@ -3378,7 +3522,7 @@ def _restore_args(
             # still compares it.
             continue
         if value is None:
-            args.append(f"-{tag}=")
+            args.append(f"{_RIGHTS_FIELD if tag == _RIGHTS else '-' + tag}=")
             continue
         for item in _items(value):
             add(tag, item, raw)
@@ -3406,12 +3550,10 @@ def _restore_args(
 
 def _needs_iptc_mark(block: bytes, targets: Dict[str, Tuple[Any, bool]]) -> bool:
     """Whether an IPTC block still holds text that is not ASCII once the restore has put back its targets."""
-    if IPTC_KEYWORDS_TAG in targets:
-        words = _items(targets[IPTC_KEYWORDS_TAG][0])
-        if any(not isinstance(word, str) or not word.isascii() for word in words):
-            return True
-    return any(not value.isascii() for record, number, value in iptc_datasets(block)
-               if not ((record, number) == (2, 25) and IPTC_KEYWORDS_TAG in targets))
+    back = {number: _items(targets[tag][0]) for tag, number in _IPTC_TEXT.items() if tag in targets}
+    if any(not isinstance(word, str) or not word.isascii() for words in back.values() for word in words):
+        return True
+    return any(not value.isascii() for record, number, value in iptc_datasets(block) if (record, number) not in back)
 
 
 def _held_side_tags(targets: Dict[str, Any]) -> List[str]:
@@ -4501,6 +4643,27 @@ def parse_cli_args() -> argparse.Namespace:
              "is, with a warning.",
     )
     parser.add_argument(
+        "--author",
+        default="",
+        metavar="TEXT",
+        help="The author (EXIF Artist, XMP creator, IPTC by-line) for every folder whose metadata "
+             "file has none. A folder with author=none is left out.",
+    )
+    parser.add_argument(
+        "--copyright",
+        default="",
+        metavar="TEXT",
+        help="The copyright text (EXIF, XMP, IPTC) for every folder whose metadata file has none. "
+             "A folder with copyright=none is left out.",
+    )
+    parser.add_argument(
+        "--copyright-from",
+        type=Path,
+        default=None,
+        metavar="PHOTO",
+        help="Take the copyright text from the EXIF Copyright of this photo.",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=1,
@@ -4578,6 +4741,8 @@ def parse_cli_args() -> argparse.Namespace:
         parser.error("--workers must be >= 1")
     if args.report and args.restore:
         parser.error("--report is for the dry run and --apply, not for --restore (use --log)")
+    if args.copyright and args.copyright_from:
+        parser.error("give --copyright or --copyright-from, not both")
     return args
 
 
@@ -4675,6 +4840,17 @@ def main() -> None:
             sys.exit(1)
         return
 
+    defaults = {"author": _text(args.author), "copyright": _text(args.copyright)}
+    if args.copyright_from:
+        try:
+            defaults["copyright"] = read_copyright(args.copyright_from.expanduser())
+        except ValueError as exc:
+            error_exit(f"--copyright-from: {exc}.")
+        logger.info(f"The copyright text ({len(defaults['copyright'])} characters) is that of '{args.copyright_from}'.")
+    problem = metadata_problem(defaults)
+    if problem:
+        error_exit(f"--author, --copyright: {problem}.")
+
     report: Optional[Report] = None
     if args.report:
         try:
@@ -4700,7 +4876,7 @@ def main() -> None:
         logger.info(f"Processing: {folder} (metadata: {meta_file.name})")
 
         try:
-            metadata = read_metadata(meta_file)
+            metadata = with_defaults(read_metadata(meta_file), defaults)
         except MetadataParseError as exc:
             logger.error(f"Nothing written in {folder}: {meta_file.name}: {exc}.")
             bad_folders.append(folder)
