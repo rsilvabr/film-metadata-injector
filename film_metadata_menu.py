@@ -35,6 +35,7 @@ except Exception:
 try:
     from rich import box
     from rich.console import Console
+    from rich.markup import escape
     from rich.panel import Panel
     from rich.table import Table
 except ImportError:
@@ -52,6 +53,9 @@ class MenuConfig:
     # Where the injector keeps its backups (outside the photo library).
     # None = the injector's default, under the user's profile.
     backup_root: Optional[str] = None
+    # Written into every roll whose metadata file has none of its own ("": nothing).
+    author: str = ""
+    copyright: str = ""
 
     last_path: Optional[str] = None
     last_recursive: Optional[bool] = None
@@ -233,6 +237,9 @@ def build_args(params: Dict[str, Any], apply: bool) -> List[str]:
         args.append("--cleanup-xmp-dtd")
     if params.get("details"):
         args.append("--details")
+    for key in ("author", "copyright"):
+        if params.get(key):
+            args.append(f"--{key}={params[key]}")  # in one piece: the text may start with "-"
     if params.get("backup_root"):
         args += ["--backup-root", str(params["backup_root"])]
     return args
@@ -241,7 +248,7 @@ def build_args(params: Dict[str, Any], apply: bool) -> List[str]:
 def run_injector(params: Dict[str, Any], apply: bool) -> int:
     args = build_args(params, apply)
     cmd = [sys.executable, str(INJECTOR)] + args
-    console.print(f"\n[dim]$ python film_metadata_injector.py {' '.join(args)}[/dim]\n")
+    console.print(f"\n[dim]$ python film_metadata_injector.py {escape(' '.join(args))}[/dim]\n")
     return subprocess.call(cmd, cwd=str(SCRIPT_DIR))
 
 
@@ -306,7 +313,7 @@ def wizard_new_run(cfg: ConfigManager, preset: Optional[Dict[str, Any]] = None) 
 
     params: Dict[str, Any] = {
         "path": folder, "recursive": recursive, "workers": workers, "timeout": timeout,
-        "cleanup": cleanup, "backup_root": backup_root,
+        "cleanup": cleanup, "backup_root": backup_root, "author": c.author, "copyright": c.copyright,
     }
 
     console.print(Panel("Step 3/4 - Summary", box=box.ROUNDED))
@@ -320,6 +327,8 @@ def wizard_new_run(cfg: ConfigManager, preset: Optional[Dict[str, Any]] = None) 
         ("Timeout", f"{timeout}s" if timeout else "auto (60s + 1s/MB)"),
         ("Cleanup XMP DTD", "yes" if cleanup else "no"),
         ("Backups", backup_root),
+        ("Author", escape(c.author) or "(none; menu 5)"),
+        ("Copyright", escape(c.copyright) or "(none; menu 5)"),
     ]:
         table.add_row(label, value)
     console.print(table)
@@ -381,6 +390,9 @@ FIELDS = [
     ("lens",           "Lens",                   "50mm f/1.4, D.Zuiko 38mm f/1.8..."),
     ("dev",            "Development process",    "C-41, E-6, D-76, HC-110, Xtol..."),
     ("scan_date",      "Scan date",              "YYYY-MM-DD (optional)"),
+    ("roll",           "Roll number",            "23, 125-126..."),
+    ("lab_no",         "Lab number",             "the lab's own number (optional)"),
+    ("headline",       "Headline",               "what the roll shows: Trip to Kanazawa..."),
     ("notes",          "Notes",                  "free text"),
 ]
 
@@ -535,7 +547,9 @@ def menu_settings(cfg: ConfigManager) -> None:
         console.print(Panel(
             f"  1  Default workers          [{c.default_workers}]\n"
             f"  2  Backup folder            [{backup_root_of(cfg)}]\n"
-            f"  3  Reset all settings\n"
+            f"  3  Author                   {escape(c.author) or '(none)'}\n"
+            f"  4  Copyright                {escape(c.copyright) or '(none)'}\n"
+            f"  5  Reset all settings\n"
             f"  0  Back\n"
             f"[dim]Config file: {cfg.config_path}[/dim]",
             title="Default Settings", box=box.ROUNDED))
@@ -547,7 +561,17 @@ def menu_settings(cfg: ConfigManager) -> None:
             value = ask("Backup folder (outside the photo library)", backup_root_of(cfg))
             c.backup_root = str(Path(value).expanduser()) if value else None
             cfg.save()
-        elif choice == "3":
+        elif choice in ("3", "4"):
+            key = "author" if choice == "3" else "copyright"
+            value = ask(f"{key.capitalize()} for every roll without its own ('none' for no text)", getattr(c, key))
+            value = "" if value.lower() == "none" else value
+            problem = fmi.metadata_problem({key: value}) if FMI_AVAILABLE else None
+            if problem:
+                console.print(f"[red]{problem} - not saved.[/red]")
+            else:
+                setattr(c, key, value)
+                cfg.save()
+        elif choice == "5":
             if ask_yes_no("Reset ALL settings and presets?", False):
                 cfg.config = MenuConfig()
                 cfg.save()
