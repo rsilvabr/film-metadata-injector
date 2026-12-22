@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -428,7 +429,9 @@ def _old_date(value: Any) -> Optional[Tuple[str, str]]:
 # ---------------------------------------------------------------------------
 # Utilities
 # ---------------------------------------------------------------------------
-def run_exiftool_with_args_file(args: List[str], timeout: int = 60) -> subprocess.CompletedProcess:
+def run_exiftool_with_args_file(
+    args: List[str], timeout: int = 60, drop_output: bool = False
+) -> subprocess.CompletedProcess:
     """
     Run ExifTool with its arguments as an argument file on standard input
     (`-@ -`, UTF-8, one argument per line), so special characters in paths and
@@ -441,7 +444,8 @@ def run_exiftool_with_args_file(args: List[str], timeout: int = 60) -> subproces
     space and its line end, and one space after "=" in `-TAG=value` (not after
     `#^=`, which the restore uses), and keeps everything else as it is.
     `#[CSTR]` lines are not used: ExifTool 13.59 leaves a backslash before
-    every $ and @ in them.
+    every $ and @ in them. drop_output: its standard output (a whole image,
+    with `-o -`) is not kept.
     """
     lines = ["-charset", "filename=utf8"]
     # A line break would split one argument into two.
@@ -450,12 +454,13 @@ def run_exiftool_with_args_file(args: List[str], timeout: int = 60) -> subproces
     raw = subprocess.run(
         command,
         input=("\n".join(lines) + "\n").encode("utf-8"),
-        capture_output=True,
+        stdout=subprocess.DEVNULL if drop_output else subprocess.PIPE,
+        stderr=subprocess.PIPE,
         timeout=timeout,
         check=False,
     )
     stdout, stderr = (
-        out.decode("utf-8", errors="replace").replace("\r\n", "\n") for out in (raw.stdout, raw.stderr)
+        (out or b"").decode("utf-8", errors="replace").replace("\r\n", "\n") for out in (raw.stdout, raw.stderr)
     )
     if raw.returncode != 0:
         raise subprocess.CalledProcessError(raw.returncode, command, stdout, stderr)
@@ -1904,13 +1909,8 @@ def exif_damage(f: Any) -> Optional[str]:
     return None
 
 
-def _note_cannot_be_written(note: bytes, make: Any, new_make: Any, new_model: Any, endian: str, timeout: int) -> bool:
-    """
-    Whether ExifTool refuses to write a TIFF with this maker note once the
-    file has the new Make and Model. It decides that by the note's first
-    bytes and the Make, so it is asked with a tiny TIFF that holds nothing
-    else, in the temp folder.
-    """
+def _tiny_tiff(make: Any, exif: List[Tuple[int, int, bytes]], endian: str) -> bytes:
+    """A TIFF that holds nothing but a Make and these entries (tag, type, bytes) in its ExifIFD."""
     def ifd(entries: List[Tuple[int, int, bytes]], at: int) -> bytes:
         table, values, start = b"", b"", at + 2 + 12 * len(entries) + 4
         for tag, typ, raw in entries:
@@ -1924,10 +1924,20 @@ def _note_cannot_be_written(note: bytes, make: Any, new_make: Any, new_model: An
     old = (_shown(make) or "?").encode("utf-8") + b"\0"
     first = ifd([(271, 2, old), (34665, 4, b"\0" * 4)], 8)
     first = ifd([(271, 2, old), (34665, 4, struct.pack(endian + "I", 8 + len(first)))], 8)
+    return ((b"II*\0" if endian == "<" else b"MM\0*") + struct.pack(endian + "I", 8) + first
+            + ifd(sorted(exif), 8 + len(first)))
+
+
+def _note_cannot_be_written(note: bytes, make: Any, new_make: Any, new_model: Any, endian: str, timeout: int) -> bool:
+    """
+    Whether ExifTool refuses to write a TIFF with this maker note once the
+    file has the new Make and Model. It decides that by the note's first
+    bytes and the Make, so it is asked with a tiny TIFF that holds nothing
+    else, in the temp folder.
+    """
     file = Path(tempfile.mkdtemp(prefix="fmi-note-")) / "note.tif"
     try:
-        file.write_bytes((b"II*\0" if endian == "<" else b"MM\0*") + struct.pack(endian + "I", 8) + first
-                         + ifd([(0x927C, 7, note)], 8 + len(first)))
+        file.write_bytes(_tiny_tiff(make, [(0x927C, 7, note)], endian))
         run_exiftool_with_args_file(
             ["-q", "-overwrite_original", f"-IFD0:Make= {_shown(new_make)}", f"-IFD0:Model= {_shown(new_model)}",
              "-ExifIFD:ISO=1", str(file)], timeout=timeout)
@@ -1938,22 +1948,64 @@ def _note_cannot_be_written(note: bytes, make: Any, new_make: Any, new_model: An
     return False
 
 
+def writes_exif(is_tiff: bool, commands: List[Tuple[str, str, str, str]]) -> bool:
+    """Whether ExifTool goes through the EXIF directories for these commands; a JPEG's segment is else copied as it is."""
+    return is_tiff or not all(field.startswith(("-IPTC:", "-XMP", "-Photoshop:")) for field, _, _, _ in commands)
+
+
+def first_camera(img_path: Path, snapshot: Dict[str, Any], own: Dict[str, Any]) -> Tuple[Any, Any]:
+    """The Make and Model a restore gives an image. snapshot: its tags now; own: see own_tags."""
+    tags = {**snapshot, **own, **(v100_camera(img_path) or {})}
+    return tags.get("IFD0:Make"), tags.get("IFD0:Model")
+
+
+def way_back_problem(path: Path, camera: Tuple[Any, Any], timeout: int) -> Optional[str]:
+    """
+    Why ExifTool would refuse to write this file with the Make and Model
+    that a restore gives it (camera: see first_camera). None: it would, or
+    the file has no maker note that could stop it. ExifTool chooses by the
+    Make how to read a maker note. With "Canon" it copies the damaged note of a Fuji Frontier
+    without a look; with the Frontier's own Make it finds the damage and
+    refuses the whole file, so such an image could be written and never
+    restored. ExifTool itself is asked, with the whole file (a pointer in a
+    note can count from the start of the file); what it writes is dropped.
+    SilverFast's note is left out: the restore writes past it (see
+    write_side_file).
+    """
+    note = maker_note(path)
+    if note is None:
+        note = maker_note(path, "IFD0")
+    if note is None or note.startswith(SILVERFAST_NOTE):
+        return None
+    try:
+        run_exiftool_with_args_file(
+            ["-q", "-o", "-", *(f"-IFD0:{tag}=" + ("" if value is None else f" {_shown(value)}")
+                                for tag, value in zip(("Make", "Model"), camera)),
+             "-ExifIFD:ISO=1", _abs(path)], timeout=timeout, drop_output=True)
+    except subprocess.CalledProcessError as exc:
+        said = " ".join((exc.stderr or "").split()).partition(" - ")[0] or f"exit code {exc.returncode}"
+        return (f"its maker notes are damaged, or of a kind that ExifTool does not write: with the file's own Make "
+                f"({_shown(camera[0]) or 'none'}) it refuses the file ({said}), so a restore could never put that Make back")
+    return None
+
+
 def write_problem(
     img_path: Path, iptc: Optional[bytes], commands: List[Tuple[str, str, str, str]], snapshot: Dict[str, Any],
-    timeout: int = 60,
+    timeout: int = 60, own: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """
     Why ExifTool would refuse to write these commands into this file, or
     would write them where its own reader does not see them: what can be
     told by reading, so that the dry run says it too (None: nothing found;
-    ExifTool may still find something when it writes).
+    ExifTool may still find something when it writes). Also why it could not
+    be restored after them (see way_back_problem). own: see own_tags.
     """
     fields = [field for field, _, _, _ in commands]
     records = [record for record, _, _ in iptc_datasets(iptc or b"")]
     if records != sorted(records) and any(field.startswith("-IPTC:") for field in fields):
         return "the records of its IPTC block are not in order, so ExifTool would not write into it"
     is_tiff = img_path.suffix.lower() in (".tif", ".tiff")
-    if not is_tiff and all(field.startswith(("-IPTC:", "-XMP", "-Photoshop:")) for field in fields):
+    if not writes_exif(is_tiff, commands):
         return None  # the EXIF segment is copied as it is
     with _exif_source(img_path) as source:
         damage = None if source is None else exif_damage(source)
@@ -1971,6 +2023,13 @@ def write_problem(
             if _note_cannot_be_written(note, snapshot.get("IFD0:Make"), new.get("IFD0:Make"), new.get("IFD0:Model"),
                                        endian, timeout):
                 return _NOTE_HINT
+    return way_back_problem(img_path, first_camera(img_path, snapshot, own or {}), timeout)
+
+
+def read_only_problem(path: Path) -> Optional[str]:
+    """Why Windows will not let a file be replaced: its read-only mark (None: no mark; other systems replace it)."""
+    if getattr(path.stat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_READONLY:
+        return "it is marked read-only; take the mark off (Properties, or attrib -r) and run again"
     return None
 
 
@@ -3003,6 +3062,8 @@ def _backup_and_apply_locked(
         )
         return FAILED
 
+    way_back = first_camera(img_path, before, own_tags(record, before)[0])
+
     intended = intended_values(before, commands)
     planned = dict(intended)
     problem = (iptc_text_problem(iptc_text_state(iptc[0] if iptc else None), commands)
@@ -3116,7 +3177,9 @@ def _backup_and_apply_locked(
                     intended["XMP-dc:Subject"] = _single(subject[1:])
                 problem = (side_file_image_problem(tmp, image_hash, after.pop(IMAGE_HASH_KEY, ""), pixel_hash)
                            or read_back_problem(intended, after, bool(warnings))
-                           or maker_note_problem(img_path, tmp, bool(camera), timeout))
+                           or maker_note_problem(img_path, tmp, bool(camera), timeout)
+                           or (way_back_problem(tmp, way_back, timeout) if writes_exif(kind == "tiff", commands)
+                               else None))
     if problem:
         logger.error(
             f"'{img_path}' was not changed: ExifTool's new version was thrown away because "
@@ -3788,6 +3851,11 @@ def _restore_image_locked(
             wrote = True
     except subprocess.CalledProcessError as exc:
         detail = ((exc.stderr or "") + (exc.stdout or "")).strip() or str(exc)
+        if re.match(r"Error: \[minor\] .*Maker ?Notes", detail, re.IGNORECASE) and record is not None:
+            # Only 1.1.0-dev5 and older wrote such a file (see way_back_problem).
+            detail += (" - its maker notes are damaged and ExifTool stops at them, now that the Make goes back. On a COPY "
+                       "it writes past them with -m; the original values are in the first entry's \"before\" of "
+                       f"'{backup_file}'")
         logger.error(f"Restore failed for '{img_path}': {detail}")
         _remove_quietly(tmp)
         return "failed"
@@ -4405,7 +4473,7 @@ def analyse_image(
     if commands:
         problem = (iptc_text_problem(state, commands)
                    or restore_problem(snapshot, intended_values(snapshot, commands))
-                   or write_problem(img_path, iptc[0] if iptc else None, commands, snapshot, options.timeout))
+                   or write_problem(img_path, iptc[0] if iptc else None, commands, snapshot, options.timeout, own))
         if problem:
             logger.error(f"'{img_path.name}' was not changed: {problem}.")
             return failed

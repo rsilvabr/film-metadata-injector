@@ -10,6 +10,7 @@ Run:  python -m unittest discover -s tests -v
 
 import contextlib
 import io
+import json
 import shutil
 import struct
 import subprocess
@@ -690,6 +691,84 @@ class TestMakerNotes(TextCase):
         self.assertEqual(self.restore_here(img.parent)[0], (1, 0, 1))
         self.assert_same_file(before, img, "restore")
         self.assertEqual(fmi.maker_note(img), shapes.SILVERFAST_NOTE[2])
+
+    @staticmethod
+    def frontier_note(damaged: bool) -> Any:
+        """A Fuji note as the Frontier writes it: one text, its pointer counted from the start of the note."""
+        text = b"FinePix Test\0\0"
+        return 0x927C, 7, (b"FUJIFILM" + struct.pack("<IHHHIII", 12, 1, 0x8000, 2, len(text), 0xFFFF0000 if damaged else 30, 0)
+                           + text)
+
+    def frontier(self, folder: str, name: str = "a.jpg", damaged: bool = True, make: str = "FUJI PHOTO FILM CO., LTD.") -> Path:
+        if name.endswith("tif") and not HAS_TIFFFILE:
+            self.skipTest("tifffile not installed")
+        return self.roll(name, folder=folder, make=make, exif=[*exif_dates(shapes.OLD), self.frontier_note(damaged)])
+
+    def test_a_damaged_note_refuses_the_file(self) -> None:
+        """
+        With Canon, ExifTool copies a damaged Frontier note without a look, and refuses the file as soon as the
+        Frontier's Make is to go back: such a file could be written and never restored. With another make, or without
+        one, it refuses the write itself, which the dry run did not say.
+        """
+        cases = [(name, "FUJI PHOTO FILM CO., LTD.", make) for name in ("a.jpg", "a.tif") for make in ("Olympus", None)]
+        cases += [("a.jpg", "FUJI PHOTO FILM CO., LTD.", "Canon"), ("a.jpg", "NORITSU KOKI", "Canon")]
+        for i, (name, old, make) in enumerate(cases):
+            with self.subTest(name=name, old=old, make=make):
+                img = self.frontier(f"r{i}", name, make=old)
+                raw = img.read_bytes()
+                ini = "film=x\niso=200\n" + (f"camera_make={make}\n" if make else "")
+                self.write_metadata(img.parent, ini, "film-metadata.ini")
+                for action in ((), ("--apply",)):
+                    result = self.run_injector(str(img.parent), *action, "--backup-root", str(self.backups))
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("its maker notes are damaged", result.stdout + result.stderr)
+                    self.assertIn(old, result.stdout + result.stderr)
+                self.assertEqual(img.read_bytes(), raw)
+                self.assertFalse(fmi.backup_path_for(img, self.backups).exists())
+
+    def test_a_sound_note_is_no_reason_to_refuse(self) -> None:
+        for i, (name, make) in enumerate((("a.jpg", "Canon"), ("a.jpg", "Olympus"), ("a.tif", "Olympus"))):
+            with self.subTest(name=name, make=make):
+                img = self.frontier(f"r{i}", name, damaged=False)
+                before, note = self.dump(img), fmi.maker_note(img)
+                self.apply(img.parent, f"camera_make={make}\nfilm=x\niso=200\n")
+                self.assertEqual(self.tags(img, "IFD0:Make"), [make])
+                self.assertEqual(self.restore(img.parent).returncode, 0)
+                self.assert_same_file(before, img, "restore")
+                self.assertEqual(fmi.maker_note(img), note)
+
+    def test_a_note_that_only_the_new_make_can_pass(self) -> None:
+        """A TIFF: with its own Make (Canon) ExifTool takes the Frontier's note for Canon's and refuses the file."""
+        img = self.frontier("r", "a.tif", damaged=False, make="Canon")
+        raw = img.read_bytes()
+        # Also when only the new version shows it: the way back is tried on the side file too.
+        for check in (fmi.write_problem, lambda *args: None):
+            with mock.patch.object(fmi, "write_problem", check):
+                counts, log = self.run_here(img.parent, camera_make="Olympus", film="x")
+            self.assertEqual((counts, img.read_bytes()), ((0, 1, 0), raw), log)
+            self.assertIn("could never put that Make back", log)
+            self.assertEqual([p.name for p in img.parent.iterdir()], [img.name])
+            self.assertFalse(fmi.backup_path_for(img, self.backups).exists())
+
+    def test_a_damaged_note_that_an_older_version_wrote(self) -> None:
+        img = self.frontier("r")
+        before = self.dump(img)
+        with mock.patch.object(fmi, "way_back_problem", lambda *args: None):
+            self.assertEqual(self.run_here(img.parent, camera_make="Canon", film="x")[0], (1, 0, 0))
+        raw = img.read_bytes()
+        self.assertEqual(self.run_here(img.parent, camera_make="Canon", film="x")[0], (0, 0, 0))  # nothing to change
+        counts, log = self.run_here(img.parent, camera_make="Canon", film="y")
+        self.assertEqual((counts, img.read_bytes()), ((0, 1, 0), raw))
+        self.assertIn("with the file's own Make (FUJI PHOTO FILM CO., LTD.)", log)
+        counts, log = self.restore_here(img.parent)
+        self.assertEqual((counts[1], img.read_bytes()), (1, raw))
+        self.assertIn("On a COPY it writes past them with -m", log)
+        # The way that message names does give the original back.
+        old = json.loads(fmi.backup_path_for(img, self.backups).read_text(encoding="utf-8"))["entries"][0]["before"]
+        now, copy = fmi.read_tag_snapshot(img), img.with_name("copy.jpg")
+        targets = {tag: (old.get(tag), True) for tag in {*old, *now} if old.get(tag) != now.get(tag)}
+        fmi.run_exiftool_with_args_file(["-m", *fmi._restore_args(img, targets, now, lambda data: img, copy)])
+        self.assert_same_file(before, copy, "by hand")
 
     def canon_photo(self, folder: str) -> Path:
         """A photo with a Canon maker note: an IFD with one text, pointed to from the start of the EXIF segment."""
