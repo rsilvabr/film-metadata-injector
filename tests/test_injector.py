@@ -345,6 +345,11 @@ class TestParsing(unittest.TestCase):
         self.assertIsNone(self.fmi.parse_date("2023-02-30"))
         self.assertIsNone(self.fmi.parse_date("15/05/2023"))
         self.assertIsNotNone(self.fmi.parse_date("2023-05-15"))
+        for sep in "-:":  # every form the pattern lets through
+            for tail in ("", " 14:30:00", "T14:30:00", " 14:30:00.5", "T14:30:00.5+09:00"):
+                text = f"2023{sep}05{sep}15{tail}"
+                self.assertIsNotNone(self.fmi.parse_date(text), text)
+                self.assertEqual(self.fmi.exif_datetime_of(text), "2023:05:15 " + (tail[1:9] or "00:00:00"))
         self.assertEqual(self.fmi.to_exif_datetime("2023-05-15"), "2023:05:15 00:00:00")
         self.assertEqual(
             self.fmi.to_exif_datetime("2023-05-15T10:30:00+09:00"), "2023:05:15 10:30:00"

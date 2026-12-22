@@ -46,8 +46,10 @@ def text_entry(tag: int, value: str) -> Entry:
 
 
 def exif_dates(original: Optional[str] = None, created: Optional[str] = None, subsec: Optional[str] = None,
-               offset: Optional[str] = None) -> List[Entry]:
-    fields = ((0x9003, original), (0x9004, created), (0x9291, subsec), (0x9011, offset))
+               offset: Optional[str] = None, subsec_d: Optional[str] = None,
+               offset_d: Optional[str] = None) -> List[Entry]:
+    fields = ((0x9003, original), (0x9004, created), (0x9291, subsec), (0x9011, offset), (0x9292, subsec_d),
+              (0x9012, offset_d))
     return sorted(text_entry(tag, value) for tag, value in fields if value is not None)
 
 
@@ -184,6 +186,22 @@ ROWS: Dict[str, Row] = {
                                         **_follows(create=SCANNED, sub=None, off=None, sub_d=None, off_d=None)),
     "D9_fraction_and_zone_moved": Row({"exif": exif_dates(OLD, None, "65", "+09:00")},
                                       **_follows(create=OLD, sub=None, off=None, sub_d="65", off_d="+09:00")),
+    # The next five: the minors of the round 2 check.
+    "D9_digitized_fraction_and_zone_replaced": Row(
+        {"exif": exif_dates(OLD, NORITSU_BLANK, None, None, "31", "-03:00")},
+        **_follows(create=OLD, dtd=OLD, sub_d=None, off_d=None)),
+    "D9_scan_date_over_digitized_fraction": Row(
+        {"exif": exif_dates(OLD, SCANNED, "65", "+09:00", "31", "-03:00")},
+        **_follows(create=SCAN_INI, sub=None, off=None, sub_d=None, off_d=None),
+        ini=INI + "scan_date=2024-03-10\n", edited=EDITED + "scan_date=2024-03-10\n"),
+    "D9_blank_fraction_left_alone": Row({"exif": exif_dates(OLD, None, "  ", None, " ")},
+                                        **_follows(create=OLD, dtd=OLD, sub="", sub_d="")),
+    "D4e_real_xmp_digitized_date": Row(
+        {"exif": exif_dates(OLD), "xmp": xmp_dates(exif_DateTimeDigitized="2018-01-02T03:04:05")},
+        **_follows(create=None, dtd="2018:01:02 03:04:05"), says="the old date is only in the backup"),
+    "D4e_same_xmp_digitized_date": Row(
+        {"exif": exif_dates(OLD), "xmp": xmp_dates(exif_DateTimeDigitized="2019-08-15T15:02:12.50+09:00")},
+        **_follows(create=OLD, dtd="2019:08:15 15:02:12.50+09:00")),
     "D10_xmp_copies": Row(
         {"exif": exif_dates(OLD, SCANNED),
          "xmp": xmp_dates(exif_DateTimeOriginal="2019-08-15T15:02:12.65+09:00", photoshop_DateCreated="2019-08-15")},

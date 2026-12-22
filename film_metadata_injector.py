@@ -220,8 +220,11 @@ def parse_date(date_str: str) -> Optional[datetime.date]:
         "%Y:%m:%d %H:%M:%S",     # EXIF with time: 2023:05:15 10:30:00
         "%Y:%m:%d %H:%M:%S.%f",  # EXIF with subseconds: 2023:05:15 10:30:00.123
         "%Y-%m-%d %H:%M:%S",     # YAML with time: 2023-05-15 10:30:00
+        "%Y-%m-%d %H:%M:%S.%f",  # YAML with subseconds: 2023-05-15 10:30:00.123
         "%Y-%m-%dT%H:%M:%S",     # ISO with T: 2023-05-15T10:30:00
         "%Y-%m-%dT%H:%M:%S.%f",  # ISO with T and subseconds
+        "%Y:%m:%dT%H:%M:%S",     # EXIF date with T
+        "%Y:%m:%dT%H:%M:%S.%f",
     ]
     for fmt in formats:
         try:
@@ -774,15 +777,18 @@ def date_commands(
       the backup does not know (is_frame_date: a roll written by v1.0.0, a
       folder moved away from its backups): taken for the tool's own;
     - any other date: replaced, and moved to CreateDate and
-      XMP-exif:DateTimeDigitized if CreateDate is blank and there is no
+      XMP-exif:DateTimeDigitized if neither has a date and there is no
       scan_date;
     - any other text: DateRefused.
 
     Whenever DateTimeOriginal then holds the tool's date, what would
     contradict it goes too: its fraction of a second and time zone are
     deleted (moved, if the date is moved), and the XMP copies of the date are
-    set to it where the file has them. Those that another program changed
-    after a run (edited: see edited_companions) are left, with a warning.
+    set to it where the file has them. In the same way a new CreateDate does
+    not keep the fraction and the time zone of the old one. Those that
+    another program changed after a run (edited: see edited_companions) are
+    left, with a warning. A blank fraction or time zone says nothing and is
+    left alone (ExifTool could not put a blank fraction back).
     """
     commands: List[Tuple[str, str, str, str]] = []
     kept: List[str] = []  # the edited ones this run would have changed
@@ -795,6 +801,15 @@ def date_commands(
         elif current != value:
             field = "-" + tag.replace("ExifIFD:", "EXIF:") + ("=" if value is None else "")
             commands.append((field, "" if current is None else str(current), value or "", description))
+
+    def filled(tag: str) -> str:
+        """A fraction or a time zone, "" if it is blank."""
+        text = str(snapshot.get(tag) or "")
+        return text if re.search(r"[0-9A-Za-z]", text) else ""
+
+    def drop(tag: str, description: str) -> None:
+        if filled(tag):
+            put(tag, None, description)
 
     date_raw = str(metadata.get("date") or "")
     if str(metadata.get("date_precision") or "").strip().lower() == "unknown":
@@ -829,18 +844,21 @@ def date_commands(
             if old is None:
                 raise DateRefused(f"its DateTimeOriginal is neither a date nor blank ({present!r})")
             result = wanted
-            if not scan_date:
-                if is_blank_date(snapshot.get(_CREATE)):
-                    moved = old
-                elif snapshot.get(_CREATE) != old[0]:
-                    logger.info(
-                        f"{name}: DateTimeOriginal ({present}) is replaced; CreateDate already holds "
-                        f"{snapshot.get(_CREATE)} and is kept, so the old date is only in the backup."
-                    )
+            # The date of the scan the file already has: CreateDate, else its XMP copy.
+            holder = _XMP_DTD if is_blank_date(snapshot.get(_CREATE)) and not cleanup_xmp_dtd else _CREATE
+            scanned = snapshot.get(holder)
+            same = _says_date(scanned, old[0])
+            if not scan_date and (is_blank_date(scanned) or (same and holder == _XMP_DTD)):
+                moved = old
+            elif not scan_date and not same:
+                logger.info(
+                    f"{name}: DateTimeOriginal ({present}) is replaced; {holder.replace('ExifIFD:', '')} already "
+                    f"holds {scanned} and is kept, so the old date is only in the backup."
+                )
         put(_DTO, result if result is not None else present, "date")
         if result is not None:
-            put(_SUBSEC_O, None, "date (fraction of the old date)")
-            put(_OFFSET_O, None, "date (time zone of the old date)")
+            drop(_SUBSEC_O, "date (fraction of the old date)")
+            drop(_OFFSET_O, "date (time zone of the old date)")
 
     if scan_date:
         wanted = exif_datetime_of(scan_date)
@@ -855,16 +873,22 @@ def date_commands(
         else:
             put(_CREATE, wanted, "scan_date")
             put(_XMP_DTD, wanted, "scan_date (XMP sync)")
+            drop(_SUBSEC_D, "scan_date (fraction of the old one)")
+            drop(_OFFSET_D, "scan_date (time zone of the old one)")
     elif moved:
         put(_CREATE, moved[0], "scan_date (moved from DateTimeOriginal)")
-        if snapshot.get(_SUBSEC_O):
-            put(_SUBSEC_D, str(snapshot[_SUBSEC_O]), "scan_date (its fraction)")
-        offset = str(snapshot.get(_OFFSET_O) or "")
-        if re.search(r"[0-9A-Za-z]", offset):
+        if filled(_SUBSEC_O):
+            put(_SUBSEC_D, filled(_SUBSEC_O), "scan_date (its fraction)")
+        else:
+            drop(_SUBSEC_D, "scan_date (fraction of the old one)")
+        offset = filled(_OFFSET_O)
+        if offset:
             if not re.match(r"^[+-]\d{2}:\d{2}$", offset):
                 raise DateRefused(f"its OffsetTimeOriginal is not a time zone ({offset!r})")
             put(_OFFSET_D, offset, "scan_date (its time zone)")
-        if not cleanup_xmp_dtd:
+        else:
+            drop(_OFFSET_D, "scan_date (time zone of the old one)")
+        if not cleanup_xmp_dtd and is_blank_date(snapshot.get(_XMP_DTD)):
             put(_XMP_DTD, moved[1], "scan_date (XMP sync)")
     # A destructive command-line flag; never read from the metadata file. With
     # a scan_date the tag is the scan_date's.
@@ -1840,7 +1864,9 @@ _COMMAND_TARGETS: Dict[str, str] = {
     "-EXIF:SubSecTimeOriginal=": "ExifIFD:SubSecTimeOriginal",
     "-EXIF:OffsetTimeOriginal=": "ExifIFD:OffsetTimeOriginal",
     "-EXIF:SubSecTimeDigitized": "ExifIFD:SubSecTimeDigitized",
+    "-EXIF:SubSecTimeDigitized=": "ExifIFD:SubSecTimeDigitized",
     "-EXIF:OffsetTimeDigitized": "ExifIFD:OffsetTimeDigitized",
+    "-EXIF:OffsetTimeDigitized=": "ExifIFD:OffsetTimeDigitized",
     "-EXIF:UserComment": "ExifIFD:UserComment",
     "-XMP-exif:DateTimeDigitized": "XMP-exif:DateTimeDigitized",
     "-XMP-exif:DateTimeDigitized=": "XMP-exif:DateTimeDigitized",
