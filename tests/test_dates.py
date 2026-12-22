@@ -588,13 +588,14 @@ class TestNoMemory(DatesCase):
 class TestCommands(DatesCase):
     def test_every_command_is_a_managed_tag(self) -> None:
         with self.assertRaises(ValueError):
-            fmi.intended_values({}, [("-EXIF:Artist", "", "x", "artist")])
+            fmi.intended_values({}, [("-EXIF:Software", "", "x", "software")])
         img = self.roll()
         with self.assertRaises(ValueError):
-            fmi.backup_and_apply(img, [("-EXIF:Artist", "", "x", "artist")], self.backups)
+            fmi.backup_and_apply(img, [("-EXIF:Software", "", "x", "software")], self.backups)
         self.assertFalse(fmi.backup_path_for(img, self.backups).exists())
-        read = {a[1:].replace("EXIF:", "ExifIFD:") for a in fmi.SNAPSHOT_READ_ARGS}
-        read |= {"IFD0:Make", "IFD0:Model"}
+        in_ifd0 = ("EXIF:Make", "EXIF:Model", "EXIF:Artist", "EXIF:Copyright")
+        read = {a[1:].rstrip("*").replace("EXIF:", "IFD0:" if a[1:] in in_ifd0 else "ExifIFD:")
+                for a in fmi.SNAPSHOT_READ_ARGS}
         self.assertLessEqual(set(fmi._COMMAND_TARGETS.values()), read, "the backup reads every tag a run writes")
 
 
