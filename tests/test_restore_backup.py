@@ -938,15 +938,15 @@ class TestFixPass2Minors(RestoreTestCase):
 HAS_TIFFFILE = importlib.util.find_spec("tifffile") is not None
 
 
-def tiff_with_blocks(path: Path, pages: List[Dict[str, Any]]) -> None:
+def tiff_with_blocks(path: Path, pages: List[Dict[str, Any]], e: str = "<") -> None:
     """
-    A little-endian TIFF, one 8x8 RGB strip per page, with metadata blocks
+    A TIFF (little-endian, or big-endian with e=">"), one 8x8 RGB strip per page, with metadata blocks
     where asked. Per page: "subfile" (its SubfileType), "ifd" [(tag, type, bytes)], "exif" and
     "subifd_exif" [(tag, type, bytes)] (an ExifIFD of the page, or of a
     SubIFD of it), "xmp", "iptc" and "irb" (a Photoshop block) as bytes.
     Types: 2 ASCII, 3 SHORT, 4 LONG, 5 RATIONAL, 7 UNDEFINED.
     """
-    out = bytearray(b"II*\0" + struct.pack("<I", 0))
+    out = bytearray((b"II*\0" if e == "<" else b"MM\0*") + struct.pack(e + "I", 0))
 
     def blob(data: bytes) -> int:
         offset = len(out)
@@ -956,13 +956,13 @@ def tiff_with_blocks(path: Path, pages: List[Dict[str, Any]]) -> None:
     def ifd(entries: List[Tuple[int, int, int, bytes]]) -> Tuple[int, int]:
         fields = []
         for tag, typ, count, raw in sorted(entries):
-            fields.append((tag, typ, count, struct.pack("<I", blob(raw)) if len(raw) > 4 else raw.ljust(4, b"\0")))
+            fields.append((tag, typ, count, struct.pack(e + "I", blob(raw)) if len(raw) > 4 else raw.ljust(4, b"\0")))
         offset = len(out)
-        out.extend(struct.pack("<H", len(fields)))
+        out.extend(struct.pack(e + "H", len(fields)))
         for tag, typ, count, raw in fields:
-            out.extend(struct.pack("<HHI", tag, typ, count) + raw)
+            out.extend(struct.pack(e + "HHI", tag, typ, count) + raw)
         next_at = len(out)
-        out.extend(struct.pack("<I", 0))
+        out.extend(struct.pack(e + "I", 0))
         return offset, next_at
 
     def field(tag: int, typ: int, raw: bytes) -> Tuple[int, int, int, bytes]:
@@ -970,29 +970,29 @@ def tiff_with_blocks(path: Path, pages: List[Dict[str, Any]]) -> None:
 
     def image(seed: int, subfile: int) -> List[Tuple[int, int, int, bytes]]:
         strip = blob(bytes((seed * 7 + i) % 256 for i in range(192)))
-        bps = blob(struct.pack("<HHH", 8, 8, 8))
-        return [(254, 4, 1, struct.pack("<I", subfile)), (256, 3, 1, struct.pack("<HH", 8, 0)),
-                (257, 3, 1, struct.pack("<HH", 8, 0)), (258, 3, 3, struct.pack("<I", bps)),
-                (259, 3, 1, struct.pack("<HH", 1, 0)), (262, 3, 1, struct.pack("<HH", 2, 0)),
-                (273, 4, 1, struct.pack("<I", strip)), (277, 3, 1, struct.pack("<HH", 3, 0)),
-                (278, 3, 1, struct.pack("<HH", 8, 0)), (279, 4, 1, struct.pack("<I", 192))]
+        bps = blob(struct.pack(e + "HHH", 8, 8, 8))
+        return [(254, 4, 1, struct.pack(e + "I", subfile)), (256, 3, 1, struct.pack(e + "HH", 8, 0)),
+                (257, 3, 1, struct.pack(e + "HH", 8, 0)), (258, 3, 3, struct.pack(e + "I", bps)),
+                (259, 3, 1, struct.pack(e + "HH", 1, 0)), (262, 3, 1, struct.pack(e + "HH", 2, 0)),
+                (273, 4, 1, struct.pack(e + "I", strip)), (277, 3, 1, struct.pack(e + "HH", 3, 0)),
+                (278, 3, 1, struct.pack(e + "HH", 8, 0)), (279, 4, 1, struct.pack(e + "I", 192))]
 
     links = []
     for i, page in enumerate(pages):
         entries = image(i + 1, page.get("subfile", 0 if i == 0 else 2)) + [field(*f) for f in page.get("ifd", [])]
         if "exif" in page:
-            entries.append((34665, 4, 1, struct.pack("<I", ifd([field(*f) for f in page["exif"]])[0])))
+            entries.append((34665, 4, 1, struct.pack(e + "I", ifd([field(*f) for f in page["exif"]])[0])))
         if "subifd_exif" in page:
             exif_at = ifd([field(*f) for f in page["subifd_exif"]])[0]
-            sub_at = ifd(image(50 + i, 1) + [(34665, 4, 1, struct.pack("<I", exif_at))])[0]
-            entries.append((330, 4, 1, struct.pack("<I", sub_at)))
+            sub_at = ifd(image(50 + i, 1) + [(34665, 4, 1, struct.pack(e + "I", exif_at))])[0]
+            entries.append((330, 4, 1, struct.pack(e + "I", sub_at)))
         for key, tag in (("xmp", 700), ("iptc", 33723), ("irb", 34377)):
             if key in page:
                 entries.append(field(tag, 1 if key == "xmp" else 7, page[key]))
         links.append(ifd(entries))
-    struct.pack_into("<I", out, 4, links[0][0])
+    struct.pack_into(e + "I", out, 4, links[0][0])
     for (_, next_at), (offset, _) in zip(links, links[1:]):
-        struct.pack_into("<I", out, next_at, offset)
+        struct.pack_into(e + "I", out, next_at, offset)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(bytes(out))
 

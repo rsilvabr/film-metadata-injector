@@ -26,6 +26,7 @@ Entry = Tuple[int, int, bytes]  # tag, type, value bytes
 BASE_INI = "camera_make=Olympus\ncamera_model=Pen-F\nfilm=Kodak Gold 200\nnotes=trip\n"
 INI = BASE_INI + "iso=200\ndate=2023-03-01\n"
 EDITED = BASE_INI + "iso=400\ndate=2023-03-08\n"
+GOLD, PORTRA, FUJI = "Kodak Gold 200", "Kodak Portra 400", "Fuji \u696d\u52d9\u7528400"
 V, V2 = "2023:03:01 00:00:00", "2023:03:08 00:00:00"
 OLD, SCANNED, SCAN_INI = "2019:08:15 15:02:12", "2019:06:03 11:13:51", "2024:03:10 00:00:00"
 
@@ -106,6 +107,44 @@ def dataset(number: int, value: str) -> bytes:
     return bytes([0x1C, 2, number]) + struct.pack(">H", len(value)) + value.encode("ascii")
 
 
+def ds(record: int, number: int, value: bytes) -> bytes:
+    return bytes([0x1C, record, number]) + struct.pack(">H", len(value)) + value
+
+
+UTF8_MARK, V4 = ds(1, 90, b"\x1b%G"), ds(2, 0, b"\0\x04")
+
+
+def text_block(encoding: str, mark: bytes = b"") -> bytes:
+    """Another program's IPTC block: two keywords, a time, a city, a caption."""
+    city, caption = ("Sendai", "beach") if encoding == "ascii" else ("Bragan\u00e7a", "A\u00e7a\u00ed")
+    if encoding == "shift_jis":
+        city, caption = "\u4ed9\u53f0", "\u590f\u306e\u6d77"
+    return (mark + V4 + ds(2, 25, caption.encode(encoding)) + ds(2, 25, b"x, y") + ds(2, 60, b"150212")
+            + ds(2, 90, city.encode(encoding)) + ds(2, 120, caption.encode(encoding)))
+
+
+# The IPTC blocks of the table: id -> (block, its state as the script names it, whether text that is not ASCII can go
+# in). tests/test_keywords_iptc.py takes each of them with an ASCII, a Latin and a Japanese film.
+IPTC_BLOCKS: Dict[str, Tuple[Optional[bytes], str, bool]] = {
+    "I0_none": (None, "none", True),
+    "I1_utf8": (text_block("utf-8", ds(1, 0, b"\0\x04") + UTF8_MARK), "utf8", True),
+    "I1e_lightroom_empty": (UTF8_MARK + ds(2, 0, b"\0\0"), "utf8", True),
+    "I2_ascii": (text_block("ascii"), "ascii-unmarked", True),
+    "I2_silverfast_date": (ds(2, 55, b"20190508") + b"\0" * 3, "ascii-unmarked", True),
+    "I3_latin": (text_block("latin-1"), "other", False),
+    "I3_shift_jis": (text_block("shift_jis"), "other", False),
+    "I3_unmarked_utf8": (text_block("utf-8"), "other", False),
+    "I3_binary_dataset": (text_block("ascii") + ds(2, 202, b"\xff\xd8\0\1"), "other", False),
+    "I4_latin_mark": (text_block("latin-1", ds(1, 90, b"\x1b.A")), "other", False),
+    "I5_over_the_limit": (V4 + ds(2, 25, b"K" * 80) + ds(2, 90, b"C" * 40), "ascii-unmarked", True),
+}
+
+
+def xmp_subjects(*words: str) -> bytes:
+    items = "".join(f"<rdf:li>{word}</rdf:li>" for word in words)
+    return xmp_packet("@").replace(b"<rdf:li>@</rdf:li>", items.encode("utf-8"))
+
+
 # ---------------------------------------------------------------------------
 # Containers
 # ---------------------------------------------------------------------------
@@ -114,13 +153,14 @@ CURRENT = b"current"
 
 def build(path: Path, exif: Optional[List[Entry]] = None, xmp: Optional[bytes] = None,
           iptc: Optional[bytes] = None, make: Union[bool, str] = True, pages: int = 1, digest: Optional[bytes] = None,
-          copy: bool = False) -> Path:
+          copy: bool = False, endian: str = "<") -> Path:
     """
     One small image, a JPEG or a TIFF by its extension, with these blocks
     (exif None: no EXIF block). pages: 1, or 3 (main image, reduced copy,
     mask) as SilverFast writes them; TIFF only. digest: an IPTCDigest in the
     Photoshop block (CURRENT: the MD5 of iptc). copy: a TIFF's IPTC block
-    again in its Photoshop block, as Photoshop writes it.
+    again in its Photoshop block, as Photoshop writes it. endian: "<" or ">"
+    (TIFF only; then give no SHORT or LONG entries).
     """
     if digest == CURRENT:
         digest = hashlib.md5(iptc or b"").digest()
@@ -144,7 +184,7 @@ def build(path: Path, exif: Optional[List[Entry]] = None, xmp: Optional[bytes] =
     for key, value in (("exif", exif), ("xmp", xmp), ("iptc", iptc)):
         if value is not None:
             page[key] = value
-    tiff_with_blocks(path, [page, {"subfile": 1}, {"subfile": 4}][:pages])
+    tiff_with_blocks(path, [page, {"subfile": 1}, {"subfile": 4}][:pages], endian)
     return path
 
 
@@ -260,6 +300,70 @@ ROWS: Dict[str, Row] = {
                             after_edit={DTO: FRONTIER_BLANK, CREATE: SCANNED},
                             ini=INI + "date_precision=Unknown\n", edited=EDITED + "date_precision=Unknown\n"),
 }
+TIFFS = ("tiff", "tiff3")
+KEYWORDS, SUBJECT, COMMENT = "IPTC:Keywords", "XMP-dc:Subject", "ExifIFD:UserComment"
+
+
+def _films(first: str, second: str, others: Tuple[List[str], List[str]] = ([], []), **more: Any) -> Dict[str, Any]:
+    """A row whose film is corrected: the first name goes, the second comes; others (IPTC, XMP) stay before it."""
+    def lists(film: str) -> Dict[str, Any]:
+        return {tag: [*words, film] if words else film for tag, words in zip((KEYWORDS, SUBJECT), others)}
+    return {"after": {DTO: V, **lists(first)}, "after_edit": {DTO: V2, **lists(second)},
+            "ini": INI.replace(GOLD, first), "edited": EDITED.replace(GOLD, second), **more}
+
+
+def _refused_film(block: str) -> Row:
+    return Row({"exif": exif_dates(), "iptc": IPTC_BLOCKS[block][0]}, ini=INI.replace(GOLD, FUJI),
+               refused="is not marked as UTF-8 and holds other text")
+
+
+def _iptc_row(block: str, first: str, second: str, *words: str, **more: Any) -> Row:
+    return Row({"exif": exif_dates(), "iptc": IPTC_BLOCKS[block][0]},
+               **_films(first, second, (list(words), []), containers=("jpeg", "tiff3"), **more))
+
+
+ROWS.update({
+    # --- IPTC (K3 and U1 are every row whose film changes)
+    "C7_iptc_copy_in_the_photoshop_block": Row(
+        {"exif": exif_dates(), "iptc": iptc_block("four"), "copy": True, "digest": CURRENT},
+        **_films(FUJI, PORTRA, (["four"], []), containers=TIFFS)),
+    "C8_big_endian": Row(
+        {"exif": exif_dates(OLD), "iptc": IPTC_BLOCKS["I2_silverfast_date"][0], "digest": b"\0" * 16, "endian": ">",
+         "xmp": xmp_subjects("a")}, **_films(GOLD, FUJI, ([], ["a"]), containers=TIFFS)),
+    "I0_none": _iptc_row("I0_none", FUJI, PORTRA),
+    "I1_utf8": _iptc_row("I1_utf8", FUJI, PORTRA, "A\u00e7a\u00ed", "x, y"),
+    "I1e_lightroom_empty": _iptc_row("I1e_lightroom_empty", PORTRA, FUJI),
+    "I2_ascii": _iptc_row("I2_ascii", GOLD, FUJI, "beach", "x, y"),
+    "I2_silverfast_date": _iptc_row("I2_silverfast_date", FUJI, GOLD),
+    "I3_latin": _iptc_row("I3_latin", GOLD, PORTRA, "A\u00e7a\u00ed", "x, y"),
+    "I3_shift_jis": _iptc_row("I3_shift_jis", GOLD, PORTRA, b"\x89\xc4\x82\xcc\x8aC".decode("cp1252"),
+                              "x, y"),
+    "I3_latin_film_in_japanese": _refused_film("I3_latin"),
+    "I3_shift_jis_film_in_japanese": _refused_film("I3_shift_jis"),
+    "I3_unmarked_utf8_film_in_japanese": _refused_film("I3_unmarked_utf8"),
+    "I4_latin_mark": _iptc_row("I4_latin_mark", GOLD, PORTRA, "A\u00e7a\u00ed", "x, y"),
+    "I4_latin_mark_film_in_japanese": _refused_film("I4_latin_mark"),
+    "I5_over_the_limit": _iptc_row("I5_over_the_limit", GOLD, FUJI, "K" * 80),
+    # --- the digest (G0, absent, is every other row)
+    "G1_current": Row({"exif": exif_dates(), "iptc": iptc_block("four"), "digest": CURRENT},
+                      **_films(GOLD, FUJI, (["four"], []))),
+    "G2_digest_of_nothing": Row({"exif": exif_dates(), "digest": CURRENT}, **_films(GOLD, FUJI)),
+    "G3_stale": Row({"exif": exif_dates(), "iptc": iptc_block("four"), "digest": b"0123456789abcdef"},
+                    **_films(GOLD, FUJI, (["four"], []))),
+    # --- keywords and UserComment
+    "K1_other_programs_keywords": Row(
+        {"exif": exif_dates(), "iptc": V4 + b"".join(ds(2, 25, w) for w in (b"1.50", b"007", b"a", b"a")),
+         "xmp": xmp_subjects("b", "1e5")},
+        **_films(GOLD, PORTRA, (["1.50", "007", "a", "a"], ["b", "1e5"]))),
+    "K2_film_in_another_case": Row(
+        {"exif": exif_dates(), "iptc": ds(2, 25, b"KODAK GOLD 200"), "xmp": xmp_subjects("kodak gold 200", "x")},
+        after={DTO: V, KEYWORDS: "KODAK GOLD 200", SUBJECT: ["kodak gold 200", "x"]},
+        after_edit={DTO: V2, KEYWORDS: "KODAK GOLD 200", SUBJECT: ["kodak gold 200", "x"]}),
+    "U2_other_programs_comment": Row(
+        {"exif": [*exif_dates(), (0x9286, 7, b"ASCII\0\0\0Bought at the market")]},
+        after={DTO: V, COMMENT: "Bought at the market"}, after_edit={DTO: V2, COMMENT: "Bought at the market"},
+        says="its UserComment is not from this tool"),
+})
 
 # C6: shapes refused before anything is written; the dry run says so too.
 # name -> (file name, builder arguments for tiff_with_blocks or jpeg_with_segments, reason)

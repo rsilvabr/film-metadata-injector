@@ -100,6 +100,16 @@ class MatrixCase(RestoreTestCase):
         is_tiff = img.suffix == ".tif"
         pages = read_tiff_pages(img) if is_tiff else None
         note = fmi.maker_note(img)
+        digest = row.blocks.get("digest")
+
+        def check_digest(step: str) -> None:
+            """Current where it was, else as it was; the same at the end as at the start (the dump has it)."""
+            tags = fmi.read_tag_snapshot(img, extra=(fmi.CURRENT_DIGEST_TAG,))
+            found = tags.get(fmi.DIGEST_TAG)
+            if digest == shapes.CURRENT:
+                self.assertEqual(found, tags.get("@" + fmi.CURRENT_DIGEST_TAG, fmi.NO_IPTC_DIGEST), step)
+            else:
+                self.assertEqual(found, digest and digest.hex(), step)
 
         def same_image(step: str) -> None:
             self.assertEqual(img.stat().st_mtime_ns, mtime, f"{step}: modified date")
@@ -121,6 +131,7 @@ class MatrixCase(RestoreTestCase):
             self.assertIn("Applied: ", output)
             self.assertIn(row.says, output)
             self.check_tags(img, row.after, step)
+            check_digest(step)
             self.check_unmanaged(before, img, step)
             same_image(step)
             first.append(self.dump(img))
@@ -131,6 +142,7 @@ class MatrixCase(RestoreTestCase):
                 result = self.inject(folder, *options)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.check_tags(img, row.after_edit, "apply after an edit of the metadata file")
+                check_digest("apply after an edit of the metadata file")
                 self.check_unmanaged(before, img, "apply after an edit of the metadata file")
                 same_image("apply after an edit of the metadata file")
                 self.no_change(folder, img, "second apply after the edit", *options)
@@ -142,6 +154,7 @@ class MatrixCase(RestoreTestCase):
             self.assertIn("Total images restored: 1", output)
             self.assertNotIn("changed after this tool wrote it", output)
             self.assert_same_file(before, img, f"restore ({step})")
+            check_digest("restore")
             same_image("restore")
             if not is_tiff and row.blocks.get("exif") is None:
                 self.assertEqual(img.read_bytes(), raw, "a JPEG without EXIF comes back byte for byte")

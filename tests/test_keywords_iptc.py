@@ -22,13 +22,13 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import shapes  # noqa: E402
-from shapes import exif_dates  # noqa: E402
+from shapes import FUJI, IPTC_BLOCKS, UTF8_MARK, V4, ds, exif_dates  # noqa: E402
 from test_dates import DatesCase  # noqa: E402
 from test_restore_backup import HAS_TIFFFILE, raw_value  # noqa: E402
 
 import film_metadata_injector as fmi  # noqa: E402
 
-GOLD, PORTRA = "Kodak Gold 200", "Kodak Portra 400"
+GOLD, PORTRA, CAFE = "Kodak Gold 200", "Kodak Portra 400", "Caf\u00e9 100"
 
 
 class TextCase(DatesCase):
@@ -173,44 +173,11 @@ class TestKeywords(TextCase):
         self.assertEqual(after(None, ("-=", "old"), ("+=", "new")), "new")
 
 
-def ds(record: int, number: int, value: bytes) -> bytes:
-    return bytes([0x1C, record, number]) + struct.pack(">H", len(value)) + value
-
-
-UTF8_MARK, V4 = ds(1, 90, b"\x1b%G"), ds(2, 0, b"\0\x04")
-CAFE, FUJI = "Caf\u00e9 100", "Fuji \u696d\u52d9\u7528400"
-
-
-def text_block(encoding: str, mark: bytes = b"") -> bytes:
-    """Another program's IPTC block: two keywords, a time, a city, a caption."""
-    city, caption = ("Sendai", "beach") if encoding == "ascii" else ("Bragan\u00e7a", "A\u00e7a\u00ed")
-    if encoding == "shift_jis":
-        city, caption = "\u4ed9\u53f0", "\u590f\u306e\u6d77"
-    return (mark + V4 + ds(2, 25, caption.encode(encoding)) + ds(2, 25, b"x, y") + ds(2, 60, b"150212")
-            + ds(2, 90, city.encode(encoding)) + ds(2, 120, caption.encode(encoding)))
-
-
-# The blocks of section 4.3 of the plan: id -> (block, its state, whether text that is not ASCII can go in).
-BLOCKS = {
-    "I0_none": (None, fmi.IPTC_NONE, True),
-    "I1_utf8": (text_block("utf-8", ds(1, 0, b"\0\x04") + UTF8_MARK), fmi.IPTC_UTF8, True),
-    "I1e_lightroom_empty": (UTF8_MARK + ds(2, 0, b"\0\0"), fmi.IPTC_UTF8, True),
-    "I2_ascii": (text_block("ascii"), fmi.IPTC_ASCII, True),
-    "I2_silverfast_date": (ds(2, 55, b"20190508") + b"\0" * 3, fmi.IPTC_ASCII, True),
-    "I3_latin": (text_block("latin-1"), fmi.IPTC_OTHER, False),
-    "I3_shift_jis": (text_block("shift_jis"), fmi.IPTC_OTHER, False),
-    "I3_unmarked_utf8": (text_block("utf-8"), fmi.IPTC_OTHER, False),
-    "I3_binary_dataset": (text_block("ascii") + ds(2, 202, b"\xff\xd8\0\1"), fmi.IPTC_OTHER, False),
-    "I4_latin_mark": (text_block("latin-1", ds(1, 90, b"\x1b.A")), fmi.IPTC_OTHER, False),
-    "I5_over_the_limit": (V4 + ds(2, 25, b"K" * 80) + ds(2, 90, b"C" * 40), fmi.IPTC_ASCII, True),
-}
-
-
 class TestCharset(TextCase):
     """Every kind of IPTC block x ASCII, Latin and Japanese film x JPEG and TIFF."""
 
     def check(self, name: str, file_name: str) -> None:
-        block, state, takes_all = BLOCKS[name]
+        block, state, takes_all = IPTC_BLOCKS[name]
         self.assertEqual(fmi.iptc_text_state(block), state)
         for i, film in enumerate((GOLD, CAFE, FUJI)):
             with self.subTest(film):
@@ -275,7 +242,7 @@ class TestCharset(TextCase):
         """A restore takes the tool's UTF-8 mark away only if no other text needs it."""
         for i, (args, kept) in enumerate(((["-IPTC:City=\u4ed9\u53f0"], True), (["-IPTC:City=Sendai"], False),
                                           (["-IPTC:Keywords+=\u4ed9\u53f0"], True), (["-IPTC:Keywords+=a"], True))):
-            for block in (None, BLOCKS["I2_ascii"][0]):
+            for block in (None, IPTC_BLOCKS["I2_ascii"][0]):
                 with self.subTest(args=args, block=block):
                     img = self.roll(folder=f"r{i}{block is None}", iptc=block)
                     self.assertEqual(self.run_here(img.parent, film=FUJI)[0], (1, 0, 0))
@@ -291,7 +258,7 @@ class TestCharset(TextCase):
 
     def test_block_changed_between_the_analysis_and_the_write(self) -> None:
         """City is not in the backup, so only the block itself tells."""
-        img = self.roll(iptc=BLOCKS["I2_ascii"][0])
+        img = self.roll(iptc=IPTC_BLOCKS["I2_ascii"][0])
         analysis = fmi.analyse_image(img, {"film": FUJI}, 0, self.backups, fmi.AnalysisOptions())
         self.edit(img, "-IPTC:City=Bragan\u00e7a")
         raw = img.read_bytes()
@@ -679,7 +646,7 @@ def _charset_test(name: str, file_name: str) -> Any:
     return test
 
 
-for _name in BLOCKS:
+for _name in IPTC_BLOCKS:
     for _file_name in ("a.jpg", "a.tif"):
         setattr(TestCharset, f"test_{_name}__{_file_name[2:]}", _charset_test(_name, _file_name))
 
