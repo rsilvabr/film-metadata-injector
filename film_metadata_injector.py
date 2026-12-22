@@ -601,21 +601,86 @@ def keyword_commands(
     return commands
 
 
+_COMMENT_FIELDS = ("Film", "Scanner", "Dev", "Notes")
+
+
+def parse_own_usercomment(text: str) -> Optional[Dict[str, str]]:
+    """
+    The fields of a UserComment that this tool wrote, or None if the text is
+    not in its form: "Name: value" for some of _COMMENT_FIELDS, in this order,
+    joined by " | ". Notes takes everything after it, so "Scanner:" or " | "
+    in the notes is only text.
+    """
+    fields: Dict[str, str] = {}
+    names = _COMMENT_FIELDS
+    rest: Optional[str] = text
+    while rest is not None:
+        name = next((n for n in names if rest.startswith(f"{n}: ")), None)
+        if name is None:
+            return None
+        names = names[names.index(name) + 1:]
+        rest = rest[len(name) + 2:]
+        cut = min((rest.index(f" | {n}: ") for n in names if f" | {n}: " in rest), default=None)
+        fields[name], rest = (rest, None) if cut is None else (rest[:cut], rest[cut + 3:])
+    return None if "|" in fields.get("Film", "") else fields
+
+
+def usercomment_commands(
+    metadata: Dict[str, Any],
+    snapshot: Dict[str, Any],
+    own: Dict[str, Any],
+    changed_since: Dict[str, Any],
+    camera_changes: bool,
+    replace_foreign: bool,
+    name: str,
+) -> List[Tuple[str, str, str, str]]:
+    """
+    The UserComment of one image: film, scanner, development and notes in one
+    text (see parse_own_usercomment), built again at every run from the
+    metadata file. The scanner is the one the comment already names, else the
+    Make and Model that the camera of the metadata file replaces
+    (camera_changes: in this run) or replaced. The text of another program is
+    left, with a warning, unless replace_foreign.
+    """
+    tag = "ExifIFD:UserComment"
+    present = snapshot.get(tag)
+    fields = parse_own_usercomment(present) if isinstance(present, str) else None
+    scanner = (fields or {}).get("Scanner", "")
+    if not scanner and (camera_changes or "IFD0:Make" in own or "IFD0:Model" in own):
+        scanner = " ".join(_shown(own.get(t, snapshot.get(t))) for t in ("IFD0:Make", "IFD0:Model")).strip()
+    values = (_text(metadata.get("film")), scanner, _text(metadata.get("dev")), _text(metadata.get("notes")))
+    wanted = " | ".join(f"{field}: {value}" for field, value in zip(_COMMENT_FIELDS, values) if value)
+    if not wanted or wanted == present:
+        return []
+    blank = present is None or (isinstance(present, str) and not present.strip(" \0\t\r\n"))
+    if not (blank or tag in own or (fields is not None and tag not in changed_since) or replace_foreign):
+        logger.warning(
+            f"{name}: its UserComment {'was changed by another program after this tool wrote it' if tag in changed_since else 'is not from this tool'} "
+            f"({_shown(present)[:80]!r}); left as it is. Use --replace-usercomment to replace it."
+        )
+        return []
+    return [("-EXIF:UserComment", _shown(present), wanted, "comprehensive metadata")]
+
+
 def build_exif_commands(
     metadata: Dict[str, Any],
     snapshot: Dict[str, Any],
     tool_added: Optional[Dict[str, List[str]]] = None,
+    own: Optional[Dict[str, Any]] = None,
+    changed_since: Optional[Dict[str, Any]] = None,
+    replace_usercomment: bool = False,
+    name: str = "",
 ) -> List[Tuple[str, str, str, str]]:
     """
     Build a list of ExifTool commands from the metadata file: every field but
     the dates (see date_commands). snapshot: the file's tags, exactly as they
-    are in it (read_tag_snapshot). tool_added: see keyword_commands.
+    are in it (read_tag_snapshot). tool_added: see keyword_commands. own,
+    changed_since: see own_tags.
     Returns list of tuples: (exif_field, current_value, new_value, description)
     
     Logic:
     - Make/Model: overwritten with camera info from YAML (searchable in Lightroom)
-    - Scanner info: preserved in UserComment (extracted from existing UserComment if re-run)
-    - UserComment: comprehensive single string with Film, Scanner, Dev, Notes
+    - UserComment, with the scanner info: see usercomment_commands
     """
     commands: List[Tuple[str, str, str, str]] = []
 
@@ -628,22 +693,6 @@ def build_exif_commands(
     camera_model = _text(metadata.get("camera_model"))
     make_will_change = bool(camera_make and camera_make != snapshot.get("IFD0:Make"))
     model_will_change = bool(camera_model and camera_model != snapshot.get("IFD0:Model"))
-    
-    # --- scanner_info: ALWAYS extract from existing UserComment first ---
-    # This preserves scanner info even when refining camera_make/model in YAML
-    scanner_info = ""
-    current_uc = _shown(snapshot.get("ExifIFD:UserComment"))
-    
-    # Try to extract existing "Scanner: X" from UserComment (re-run safe)
-    scanner_match = re.search(r"Scanner:\s*([^|]+)", current_uc)
-    if scanner_match:
-        scanner_info = scanner_match.group(1).strip()
-    
-    # Fallback: if no Scanner: in UserComment AND we're overwriting Make/Model,
-    # capture old Make/Model as scanner info (first run only)
-    if not scanner_info and (make_will_change or model_will_change):
-        if old_make or old_model:
-            scanner_info = f"{old_make} {old_model}".strip()
     
     # --- camera_make -> EXIF:Make ---
     if make_will_change:
@@ -681,32 +730,9 @@ def build_exif_commands(
     if lens and lens != snapshot.get("ExifIFD:LensModel"):
         commands.append(("-EXIF:LensModel", _shown(snapshot.get("ExifIFD:LensModel")), lens, "lens"))
 
-    # --- Build comprehensive UserComment ---
-    # NOTE: UserComment is rebuilt from scratch on every run. If you remove a
-    # field (e.g., 'notes') from the YAML and re-run, it will be deleted from
-    # the EXIF. The YAML is the single source of truth for UserComment.
-    film = _text(metadata.get("film"))
-    dev = _text(metadata.get("dev"))
-    notes = _text(metadata.get("notes"))
-    
-    # Build UserComment parts
-    uc_parts: List[str] = []
-    if film:
-        uc_parts.append(f"Film: {film}")
-    if scanner_info:
-        uc_parts.append(f"Scanner: {scanner_info}")
-    if dev:
-        uc_parts.append(f"Dev: {dev}")
-    if notes:
-        uc_parts.append(f"Notes: {notes}")
-    
-    if uc_parts:
-        new_uc = " | ".join(uc_parts)
-        # Only update if the new comprehensive string is different
-        if new_uc != current_uc:
-            commands.append(("-EXIF:UserComment", current_uc, new_uc, "comprehensive metadata"))
-
-    commands += keyword_commands(snapshot, film, tool_added or {})
+    commands += usercomment_commands(metadata, snapshot, own or {}, changed_since or {},
+                                     make_will_change or model_will_change, replace_usercomment, name)
+    commands += keyword_commands(snapshot, _text(metadata.get("film")), tool_added or {})
     return commands
 
 
@@ -3529,6 +3555,7 @@ class AnalysisOptions(NamedTuple):
     include_camera_files: bool = False
     timeout: int = 60
     images: int = 1
+    replace_usercomment: bool = False
 
 
 ANALYSED, SKIPPED, ANALYSIS_FAILED = "analysed", "skipped", "failed"
@@ -3589,7 +3616,8 @@ def analyse_image(
     except DateRefused as exc:
         logger.error(f"'{img_path.name}' was not changed: {exc}.")
         return failed
-    commands += build_exif_commands(metadata, snapshot, tool_added)
+    commands += build_exif_commands(metadata, snapshot, tool_added, own, changed_since,
+                                    options.replace_usercomment, img_path.name)
     state = iptc_text_state(iptc[0] if iptc else None)
     commands += iptc_mark_commands(state, commands)
     if digest_is_current(snapshot, digest_now) and any(c[0].startswith("-IPTC:") for c in commands):
@@ -3631,6 +3659,7 @@ def process_folder(
     cleanup_xmp_dtd: bool = False,
     backup_root: Path = DEFAULT_BACKUP_ROOT,
     include_camera_files: bool = False,
+    replace_usercomment: bool = False,
 ) -> Tuple[int, int, int]:
     """
     Process a single film-roll folder.
@@ -3667,7 +3696,7 @@ def process_folder(
     # Phase 1: Analysis (parallel if workers > 1)
     # The place in the folder is fixed here, before any image is read: a file
     # that fails or is skipped keeps its second.
-    options = AnalysisOptions(cleanup_xmp_dtd, include_camera_files, timeout, len(images))
+    options = AnalysisOptions(cleanup_xmp_dtd, include_camera_files, timeout, len(images), replace_usercomment)
 
     def analyse(index: int, img_path: Path) -> Analysis:
         try:
@@ -3802,6 +3831,12 @@ def parse_cli_args() -> argparse.Namespace:
         help="Also process files made by a camera (they have an ExposureTime or an FNumber). "
              "By default they are skipped: a camera photo in a roll folder has its own real "
              "date. Use it for film scanned with a camera.",
+    )
+    parser.add_argument(
+        "--replace-usercomment",
+        action="store_true",
+        help="Replace a UserComment that another program wrote. By default it is left as it "
+             "is, with a warning.",
     )
     parser.add_argument(
         "--workers",
@@ -3983,7 +4018,7 @@ def main() -> None:
             modified, failed, skipped = process_folder(
                 folder, metadata, args.apply, args.workers,
                 args.timeout, args.cleanup_xmp_dtd,
-                backup_root, args.include_camera_files,
+                backup_root, args.include_camera_files, args.replace_usercomment,
             )
         except Exception as exc:
             logger.exception(f"Unexpected error processing {folder}: {exc}")

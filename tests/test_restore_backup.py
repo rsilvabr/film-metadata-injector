@@ -296,7 +296,7 @@ class TestBackup(RestoreTestCase):
         allowed = {
             "IFD0:Make", "IFD0:Model", "ExifIFD:ISO", "ExifIFD:LensModel",
             "ExifIFD:DateTimeOriginal", "ExifIFD:CreateDate", "ExifIFD:UserComment",
-            "IPTC:Keywords", "XMP-dc:Subject", "XMP-exif:DateTimeDigitized",
+            "IPTC:Keywords", "IPTC:CodedCharacterSet", "XMP-dc:Subject", "XMP-exif:DateTimeDigitized",
         } | set(fmi.SIDE_EFFECT_TAGS)
         entry = data["entries"][0]
         self.assertEqual(entry["before"], {"IFD0:Make": "EPSON"})
@@ -539,12 +539,14 @@ class TestExactValues(RestoreTestCase):
         (folder / "film-metadata.ini").write_text(INI, encoding="utf-8")
         before = img.read_bytes()
 
-        result = self.inject(folder)
+        result = self.inject(folder, "--replace-usercomment")
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("ExifIFD:UserComment", output)
         self.assertIn("could not write it back exactly", output)
         self.assertEqual(img.read_bytes(), before, "the image must not be changed")
+        # Without the flag it is another program's text: left, and the rest is written.
+        self.check(img, ["ExifIFD:UserComment"])
 
 
 class TestImageIdentity(RestoreTestCase):
@@ -787,7 +789,7 @@ class TestDollarAndAt(RestoreTestCase):
         before = {t: raw_value(img, t) for t in tags}
         dump_before = self.dump(img)
 
-        result = self.inject(folder)
+        result = self.inject(folder, "--replace-usercomment")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("US$5 @home 100% #3", str(self.read_tags(img).get("EXIF:UserComment")))
         self.assertTrue(fmi.backup_path_for(img, self.backups).is_file())

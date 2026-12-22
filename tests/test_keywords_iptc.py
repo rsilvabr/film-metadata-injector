@@ -468,6 +468,88 @@ class TestDigest(TextCase):
         self.assertIn("Photoshop:IPTCDigest does not read back", log)
 
 
+class TestUserComment(TextCase):
+    INI = f"camera_make=Olympus\ncamera_model=Pen-F\nfilm={GOLD}\n"
+
+    def comment(self, img: Path) -> Optional[str]:
+        return self.dump(img).get("ExifIFD:UserComment")
+
+    def test_parser(self) -> None:
+        for text, fields in (
+            ("Film: a", {"Film": "a"}),
+            ("Film: a | Scanner: b c | Dev: d | Notes: e", {"Film": "a", "Scanner": "b c", "Dev": "d", "Notes": "e"}),
+            ("Scanner: b | Notes: x | Scanner: y | Film: z", {"Scanner": "b", "Notes": "x | Scanner: y | Film: z"}),
+            ("Film: a | Dev: C-41 | push 1", {"Film": "a", "Dev": "C-41 | push 1"}),
+            ("Film:   a | Notes: Scanner: y", {"Film": "  a", "Notes": "Scanner: y"}),
+            ("", None), ("Bought at the market", None), ("Dev: a | Film: b", {"Dev": "a | Film: b"}),
+            ("film: a", None), ("Film:a", None), ("x Film: a", None), ("Film: a | b", None),
+        ):
+            self.assertEqual(fmi.parse_own_usercomment(text), fields, text)
+
+    def test_notes_that_look_like_fields_settle_in_one_run(self) -> None:  # M17
+        for i, notes in enumerate(("Scanner: broken | see Dev: x", "Film: other | Scanner: y", "a | b | c",
+                                   "\u5199\u771f Scanner: \u4f0a\u8c46\u6cbc | Notes: z")):
+            with self.subTest(notes):
+                img = self.roll(folder=f"r{i}", exif=exif_dates())
+                before = self.dump(img)
+                ini = self.INI + f"notes={notes}\n"
+                self.apply(img.parent, ini)
+                self.assertEqual(self.comment(img), f"Film: {GOLD} | Scanner: EPSON | Notes: {notes}")
+                self.assertIn("No changes needed", self.apply(img.parent, ini))
+                shutil.rmtree(self.backups) if i % 2 else None  # with and without the backup
+                self.assertIn("No changes needed", self.apply(img.parent, ini))
+                self.apply(img.parent, ini.replace(GOLD, PORTRA))
+                self.assertEqual(self.comment(img), f"Film: {PORTRA} | Scanner: EPSON | Notes: {notes}")
+                if i % 2 == 0:
+                    self.assertEqual(self.restore(img.parent).returncode, 0)
+                    self.assert_same_file(before, img, "restore")
+
+    def test_another_programs_text_is_left(self) -> None:  # U2, M7
+        img = self.roll(exif=exif_dates())
+        self.edit(img, "-ExifIFD:UserComment=Bought at the market")
+        before = self.dump(img)
+        for _ in range(2):
+            output = self.apply(img.parent, self.INI)
+            self.assertIn("a.jpg: its UserComment is not from this tool ('Bought at the market')", output)
+            self.assertEqual(self.comment(img), "Bought at the market")
+            self.assertEqual(self.tags(img, "IFD0:Make", "IPTC:Keywords"), ["Olympus", GOLD])
+        # Asked for later: the scanner is still known, though Make and Model are the camera's by now.
+        self.apply(img.parent, self.INI, "--replace-usercomment")
+        self.assertEqual(self.comment(img), f"Film: {GOLD} | Scanner: EPSON")
+        self.assertIn("No changes needed", self.apply(img.parent, self.INI))
+        self.assertEqual(self.restore(img.parent).returncode, 0)
+        self.assert_same_file(before, img, "restore")
+
+    def test_the_tools_text_changed_by_another_program_is_left(self) -> None:  # invariant 8
+        img = self.roll(exif=exif_dates())
+        self.apply(img.parent, self.INI + "notes=trip\n")
+        edited = f"Film: {GOLD} | Scanner: EPSON | Notes: trip with Aki"
+        self.edit(img, f"-ExifIFD:UserComment={edited}")
+        for ini in (self.INI + "notes=trip\n", self.INI + "notes=trip\niso=400\n"):
+            self.assertIn("was changed by another program after this tool wrote it", self.apply(img.parent, ini))
+            self.assertEqual(self.comment(img), edited)
+        self.apply(img.parent, self.INI + "notes=x\n", "--replace-usercomment")
+        self.assertEqual(self.comment(img), f"Film: {GOLD} | Scanner: EPSON | Notes: x")
+
+    def test_blank_comments_are_replaced(self) -> None:  # U0
+        for i, text in enumerate(("", "   ")):
+            img = self.roll(folder=f"r{i}", exif=exif_dates())
+            self.edit(img, f"-ExifIFD:UserComment^={text}")
+            before = self.dump(img)
+            self.apply(img.parent, self.INI)
+            self.assertEqual(self.comment(img), f"Film: {GOLD} | Scanner: EPSON")
+            self.assertEqual(self.restore(img.parent).returncode, 0)
+            self.assert_same_file(before, img, "restore")
+
+    def test_the_tools_own_camera_is_never_the_scanner(self) -> None:
+        """A file without Make: a corrected camera must not make the first one the scanner."""
+        img = self.roll(exif=exif_dates(), make=False)
+        self.apply(img.parent, self.INI)
+        self.apply(img.parent, self.INI.replace("Olympus", "Nikon").replace("Pen-F", "F3"))
+        self.assertEqual(self.comment(img), f"Film: {GOLD}")
+        self.assertEqual(self.tags(img, "IFD0:Make", "IFD0:Model"), ["Nikon", "F3"])
+
+
 def _charset_test(name: str, file_name: str) -> Any:
     def test(self: TestCharset) -> None:
         if file_name.endswith("tif") and not HAS_TIFFFILE:
