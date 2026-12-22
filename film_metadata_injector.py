@@ -634,21 +634,25 @@ def usercomment_commands(
     camera_changes: bool,
     replace_foreign: bool,
     name: str,
+    v100: Optional[Dict[str, Any]] = None,
 ) -> List[Tuple[str, str, str, str]]:
     """
     The UserComment of one image: film, scanner, development and notes in one
     text (see parse_own_usercomment), built again at every run from the
     metadata file. The scanner is the one the comment already names, else the
     Make and Model that the camera of the metadata file replaces
-    (camera_changes: in this run) or replaced. The text of another program is
-    left, with a warning, unless replace_foreign.
+    (camera_changes: in this run) or replaced. v100: the Make and Model from
+    before the runs of v1.0.0 (v100_camera); a comment of this tool without a
+    scanner then stays without one, if the scanner had left none. The text of
+    another program is left, with a warning, unless replace_foreign.
     """
     tag = "ExifIFD:UserComment"
     present = snapshot.get(tag)
     fields = parse_own_usercomment(present) if isinstance(present, str) else None
     scanner = (fields or {}).get("Scanner", "")
     if not scanner and (camera_changes or "IFD0:Make" in own or "IFD0:Model" in own):
-        scanner = " ".join(_shown(own.get(t, snapshot.get(t))) for t in ("IFD0:Make", "IFD0:Model")).strip()
+        first = v100 if v100 is not None and fields is not None else {**snapshot, **own}
+        scanner = " ".join(_shown(first.get(t)) for t in ("IFD0:Make", "IFD0:Model")).strip()
     values = (_text(metadata.get("film")), scanner, _text(metadata.get("dev")), _text(metadata.get("notes")))
     wanted = " | ".join(f"{field}: {value}" for field, value in zip(_COMMENT_FIELDS, values) if value)
     if not wanted or wanted == present:
@@ -663,6 +667,22 @@ def usercomment_commands(
     return [("-EXIF:UserComment", _shown(present), wanted, "comprehensive metadata")]
 
 
+def v100_camera(img_path: Path) -> Optional[Dict[str, Any]]:
+    """
+    The Make and Model an image had before the runs of v1.0.0, from the
+    backup that version kept in the roll folder (of the first run only).
+    None if there is none, or it cannot be read.
+    """
+    try:
+        data = json.loads((img_path.parent / BACKUP_DIR_NAME / f"{img_path.name}.exif-backup.json")
+                          .read_text(encoding="utf-8"), parse_int=str, parse_float=str)
+        tags = {tag: data[0].get("EXIF:" + tag.partition(":")[2]) for tag in ("IFD0:Make", "IFD0:Model")}
+    except (OSError, ValueError, LookupError, AttributeError, TypeError):
+        return None
+    return {tag: {"base64": value[len("base64:"):]} if str(value).startswith("base64:") else value
+            for tag, value in tags.items()}
+
+
 def build_exif_commands(
     metadata: Dict[str, Any],
     snapshot: Dict[str, Any],
@@ -671,12 +691,13 @@ def build_exif_commands(
     changed_since: Optional[Dict[str, Any]] = None,
     replace_usercomment: bool = False,
     name: str = "",
+    v100: Optional[Dict[str, Any]] = None,
 ) -> List[Tuple[str, str, str, str]]:
     """
     Build a list of ExifTool commands from the metadata file: every field but
     the dates (see date_commands). snapshot: the file's tags, exactly as they
     are in it (read_tag_snapshot). tool_added: see keyword_commands. own,
-    changed_since: see own_tags.
+    changed_since: see own_tags. v100: see usercomment_commands.
     Returns list of tuples: (exif_field, current_value, new_value, description)
     
     Logic:
@@ -732,7 +753,7 @@ def build_exif_commands(
         commands.append(("-EXIF:LensModel", _shown(snapshot.get("ExifIFD:LensModel")), lens, "lens"))
 
     commands += usercomment_commands(metadata, snapshot, own or {}, changed_since or {},
-                                     make_will_change or model_will_change, replace_usercomment, name)
+                                     make_will_change or model_will_change, replace_usercomment, name, v100)
     commands += keyword_commands(snapshot, _text(metadata.get("film")), tool_added or {})
     return commands
 
@@ -3835,7 +3856,7 @@ def analyse_image(
         logger.error(f"'{img_path.name}' was not changed: {exc}.")
         return failed
     commands += build_exif_commands(metadata, snapshot, tool_added, own, changed_since,
-                                    options.replace_usercomment, img_path.name)
+                                    options.replace_usercomment, img_path.name, v100_camera(img_path))
     state = iptc_text_state(iptc[0] if iptc else None)
     commands += iptc_mark_commands(state, commands)
     if digest_is_current(snapshot, digest_now) and any(c[0].startswith("-IPTC:") for c in commands):

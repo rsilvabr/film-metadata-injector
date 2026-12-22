@@ -576,6 +576,25 @@ class TestUserComment(TextCase):
         self.assertEqual(self.comment(img), f"Film: {GOLD}")
         self.assertEqual(self.tags(img, "IFD0:Make", "IFD0:Model"), ["Nikon", "F3"])
 
+    def test_camera_corrected_on_a_roll_of_v100(self) -> None:
+        """Round 3 check, minor 5: that version's own backup says what the scanner had left."""
+        for scanner, wanted in ((None, f"Film: {GOLD}"), ("EPSON", f"Film: {GOLD} | Scanner: EPSON Olympus")):
+            with self.subTest(scanner):
+                img = self.roll(folder=f"r{scanner}", exif=exif_dates(), make=scanner or False)
+                if scanner:
+                    self.edit(img, "-IFD0:Model=Olympus")  # a scanner's Model that looks like the camera
+                old = fmi.run_exiftool_with_args_file(["-j", "-G", "-b", "-a", str(img)]).stdout
+                folder = img.parent / fmi.BACKUP_DIR_NAME
+                folder.mkdir()
+                (folder / "a.jpg.exif-backup.json").write_text(old, encoding="utf-8")
+                self.edit(img, "-IFD0:Make=Olympus", "-IFD0:Model=Pen-F", f"-ExifIFD:UserComment=Film: {GOLD}")
+                for make, model in (("Nikon", "F3"), ("Canon", "AE-1")):
+                    self.apply(img.parent, self.INI.replace("Olympus", make).replace("Pen-F", model))
+                    self.assertEqual(self.comment(img), wanted)
+                    self.assertEqual(self.tags(img, "IFD0:Make", "IFD0:Model"), [make, model])
+        (folder / "a.jpg.exif-backup.json").write_text("[1]", encoding="utf-8")
+        self.assertIsNone(fmi.v100_camera(img))
+
 
 class TestMakerNotes(TextCase):
     """SilverFast's note does not stop a file; a camera's notes must read the same after the write."""
