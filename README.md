@@ -106,7 +106,7 @@ The files are scans, so the date in the metadata file (the roll's) is the one th
 | Any other date (the scanner's) | Replaced. If `CreateDate` is blank and there is no `scan_date`, the old date moves to `EXIF:CreateDate` (ExifTool's name for `DateTimeDigitized`) and `XMP-exif:DateTimeDigitized`, with its fraction of a second and time zone. If `CreateDate` already has a date, that is kept and the old one stays in the backup only. |
 | Text that is not a date | The file is not touched and counts as failed. |
 
-With the new date, the tags that would contradict it go too: `SubSecTimeOriginal` and `OffsetTimeOriginal` of the old date are deleted, and `XMP-exif:DateTimeOriginal` and `XMP-photoshop:DateCreated` are set to the new date if the file has them (never created). `IPTC:DateCreated` is not changed yet.
+With the new date, the tags that would contradict it go too: `SubSecTimeOriginal` and `OffsetTimeOriginal` of the old date are deleted, and `XMP-exif:DateTimeOriginal` and `XMP-photoshop:DateCreated` are set to the new date if the file has them (never created). One of these four that another program set after the script had written the file — a date corrected only in the XMP (the "Date Created" field of Bridge and Lightroom), a time zone added — is left as it is, with a warning at every run. A copy that only repeats the file's date, as Lightroom writes with every save, is not a correction and follows the date. `IPTC:DateCreated` is not changed yet.
 
 If `date` is missing, or `date_precision` is `unknown`, none of these tags is touched.
 

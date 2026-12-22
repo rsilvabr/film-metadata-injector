@@ -302,6 +302,44 @@ class TestCompanions(DatesCase):
                          [shapes.V, None, None, None, None, None, shapes.V])
         self.assertIn("No changes needed", self.apply(img.parent, "date=2023-03-01\n"))
 
+    def edit(self, img: Path, *args: str) -> None:
+        """Another program."""
+        fmi.run_exiftool_with_args_file(["-overwrite_original", "-P", *args, str(img)])
+
+    def test_a_date_corrected_only_in_the_xmp_is_kept(self) -> None:
+        """Round 2 check, minor 3 (invariant 8 before rule 5): it was set back without a word."""
+        for copies in ({}, {"photoshop_DateCreated": "2019-08-15"}):  # the file's own copy, or none
+            with self.subTest(copies=copies):
+                img = self.roll(folder=f"r{len(copies)}", xmp=shapes.xmp_dates(**copies) if copies else None)
+                self.apply(img.parent, "date=2023-03-01\niso=200\n")
+                self.edit(img, "-XMP-photoshop:DateCreated=2022:12:24 18:00:00", "-ExifIFD:OffsetTimeOriginal=+09:00")
+                for ini, dto in (("date=2023-03-01\niso=200\n", shapes.V), ("date=2023-03-01\niso=400\n", shapes.V),
+                                 ("date=2023-03-08\niso=400\n", shapes.V2)):
+                    output = self.apply(img.parent, ini)
+                    self.assertIn("XMP-photoshop:DateCreated ('2022:12:24 18:00:00') was set by another program",
+                                  output.replace("ExifIFD:OffsetTimeOriginal ('+09:00'), ", ""))
+                    self.assertIn("ExifIFD:OffsetTimeOriginal ('+09:00')", output)
+                    self.assertEqual(self.tags(img, DTO, XMP_CREATED, shapes.OFF_O),
+                                     [dto, "2022:12:24 18:00:00", "+09:00"])
+                self.assertEqual(self.restore(img.parent).returncode, 0)
+                after = self.dump(img)
+                self.assertEqual([after.get(t) for t in (DTO, "ExifIFD:ISO", XMP_CREATED, shapes.OFF_O)],
+                                 [None, None, "2022:12:24 18:00:00", "+09:00"])
+                self.assertIn("was set by another program", self.apply(img.parent, "date=2023-03-01\niso=200\n"))
+                self.assertEqual(self.tags(img, DTO, XMP_CREATED), [shapes.V, "2022:12:24 18:00:00"])
+
+    def test_a_copy_of_the_date_another_program_adds_follows_it(self) -> None:
+        """Lightroom writes the date it read into the XMP with every save: not a correction."""
+        for i, copy in enumerate(("2023:03:01 00:00:00", "2023:03:01", "2023:03:01 00:00:00.00+09:00", "2023:03:01 00:00")):
+            with self.subTest(copy):
+                img = self.roll(folder=f"r{i}")
+                self.apply(img.parent, "date=2023-03-01\n")
+                self.edit(img, f"-XMP-photoshop:DateCreated={copy}", f"-XMP-exif:DateTimeOriginal={copy}")
+                output = self.apply(img.parent, "date=2023-03-08\n")
+                self.assertNotIn("another program", output)
+                self.assertEqual(self.tags(img, DTO, XMP_DTO, XMP_CREATED), [shapes.V2] * 3)
+                self.assertIn("No changes needed", self.apply(img.parent, "date=2023-03-08\n"))
+
     def test_xmp_date_that_cannot_be_put_back_refuses_the_file(self) -> None:
         for value in ("last summer", "2019-08-15T15:02:12+0900", ""):
             with self.subTest(value):

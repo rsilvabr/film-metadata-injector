@@ -30,7 +30,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable, Dict, List, NamedTuple, NoReturn, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, NoReturn, Optional, Sequence, Tuple
 
 
 def _configure_stdio_encoding() -> None:
@@ -752,6 +752,7 @@ def date_commands(
     cleanup_xmp_dtd: bool = False,
     name: str = "",
     count: int = 1,
+    edited: Sequence[str] = (),
 ) -> List[Tuple[str, str, str, str]]:
     """
     The date commands of one image (tuples as in build_exif_commands).
@@ -780,14 +781,18 @@ def date_commands(
     Whenever DateTimeOriginal then holds the tool's date, what would
     contradict it goes too: its fraction of a second and time zone are
     deleted (moved, if the date is moved), and the XMP copies of the date are
-    set to it where the file has them.
+    set to it where the file has them. Those that another program changed
+    after a run (edited: see edited_companions) are left, with a warning.
     """
     commands: List[Tuple[str, str, str, str]] = []
+    kept: List[str] = []  # the edited ones this run would have changed
 
     def put(tag: str, value: Optional[str], description: str) -> None:
         """Write a tag, or delete it (None), unless it already is so."""
         current = snapshot.get(tag)
-        if current != value:
+        if current != value and tag in edited:
+            kept.append(tag)
+        elif current != value:
             field = "-" + tag.replace("ExifIFD:", "EXIF:") + ("=" if value is None else "")
             commands.append((field, "" if current is None else str(current), value or "", description))
 
@@ -870,6 +875,11 @@ def date_commands(
         for tag in _XMP_DATE_COPIES:
             if tag in snapshot:
                 put(tag, result, "date (XMP copy)")
+    if kept:
+        logger.warning(
+            f"{name}: {', '.join(f'{t} ({snapshot[t]!r})' for t in kept)} was set by another program after "
+            f"this tool dated the file; left as it is{f', {result} is not written there' if result else ''}."
+        )
     return commands
 
 
@@ -2562,6 +2572,56 @@ def own_tags(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any]) -> Tupl
             {tag: value for tag, value in changed_since.items() if tag not in SIDE_EFFECT_TAGS})
 
 
+# The tags that say something about a date, and the date they belong to.
+_DATE_COMPANIONS = {
+    _SUBSEC_O: _DTO, _OFFSET_O: _DTO, **{tag: _DTO for tag in _XMP_DATE_COPIES},
+    _SUBSEC_D: _CREATE, _OFFSET_D: _CREATE,
+}
+
+
+def _entry_format(entry: Dict[str, Any]) -> int:
+    """The backup format of one entry: which managed tags its run read (see BACKUP_FORMAT_VERSION)."""
+    return {"1.1.0-dev1": 2, "1.1.0-dev2": 3}.get(str(entry.get("tool_version")), BACKUP_FORMAT_VERSION)
+
+
+def _entry_knows(entry: Dict[str, Any], tag: str) -> bool:
+    """Whether the run read this tag, so that not finding it in the entry means the file did not have it."""
+    return _entry_format(entry) >= 3 or not _TAGS_SINCE_FORMAT_3.match(tag)
+
+
+def _says_date(value: Any, date: Any) -> bool:
+    """Whether a date text says the same as an EXIF date, as far as it goes (day only, no seconds, a time zone)."""
+    if not isinstance(value, str) or not isinstance(date, str):
+        return False
+    match = re.match(r"^(\d{4}:\d{2}:\d{2}(?: \d{2}:\d{2}(?::\d{2})?)?)(?:\.\d*)?(?:Z|[+-]\d{2}:\d{2})?$", value)
+    return match is not None and date.startswith(match.group(1))
+
+
+def edited_companions(record: Optional[Dict[str, Any]], snapshot: Dict[str, Any]) -> List[str]:
+    """
+    The companions of a date (_DATE_COMPANIONS) that hold what another
+    program put there after a run of this tool: a date corrected in the XMP
+    only, a fraction or a time zone added. Such a value is kept. A copy that
+    only repeats the date the file had then (Lightroom writes one with every
+    save) is not an edit: it follows the date.
+    """
+    edited = set()
+    held: Optional[Dict[str, Any]] = None  # the tags as the last run or restore left them
+    known: Dict[str, Any] = {}
+    steps = [] if record is None else _history(record, snapshot)
+    for entry, before, after in [*steps, ({}, snapshot, snapshot)]:
+        for tag, date in _DATE_COMPANIONS.items():
+            if held is not None and _entry_knows(known, tag) and before.get(tag) != held.get(tag):
+                if before.get(tag) is None or _says_date(before[tag], held.get(date)):
+                    edited.discard(tag)
+                else:
+                    edited.add(tag)
+            if before.get(tag) != after.get(tag):
+                edited.discard(tag)
+        held, known = after, entry
+    return sorted(edited)
+
+
 def _plan_legacy_restore(
     legacy: Dict[str, Any], state: Dict[str, Any], skip: set
 ) -> Dict[str, Any]:
@@ -3286,7 +3346,9 @@ def analyse_image(
         )
         return Analysis(SKIPPED, [], snapshot)
     try:
-        own, changed_since = own_tags(_load_backup(backup_path_for(img_path, backup_root)), snapshot)
+        record = _load_backup(backup_path_for(img_path, backup_root))
+        own, changed_since = own_tags(record, snapshot)
+        edited = edited_companions(record, snapshot)
     except BackupError as exc:
         logger.error(f"{exc}. '{img_path.name}' was not changed; fix or move that file first.")
         return failed
@@ -3298,7 +3360,7 @@ def analyse_image(
         return failed
     try:
         commands = date_commands(snapshot, own, changed_since, metadata, index, options.cleanup_xmp_dtd,
-                                 img_path.name, options.images)
+                                 img_path.name, options.images, edited)
     except DateRefused as exc:
         logger.error(f"'{img_path.name}' was not changed: {exc}.")
         return failed
