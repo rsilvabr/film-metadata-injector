@@ -128,6 +128,42 @@ class TestKeywords(TextCase):
         self.assertEqual(self.restore(img.parent).returncode, 0)
         self.assert_same_file(before, img, "restore")
 
+    def test_restore_when_the_corrections_cancel_out(self) -> None:
+        """Round 3 check, minor 1: the right film was already there, from another program; the wrong one came and
+        went. Only ExifTool's own stamps are left to put back."""
+        block = shapes.UTF8_MARK + shapes.V4 + shapes.ds(2, 25, GOLD.encode())
+        names = [("a.jpg", {}), ("b.jpg", {"digest": shapes.CURRENT})]
+        if HAS_TIFFFILE:
+            names += [("a.tif", {"pages": 3}), ("c7.tif", {"copy": True, "digest": shapes.CURRENT})]
+        for name, more in names:
+            for sides in (("iptc", "xmp"), ("iptc",), ("xmp",)):
+                with self.subTest(name=name, sides=sides):
+                    have = {"iptc": block, "xmp": shapes.xmp_subjects(GOLD)}
+                    if "iptc" not in sides and "copy" in more:
+                        continue
+                    img = self.roll(name, "".join(sides) + name, exif=exif_dates(), **more, **{s: have[s] for s in sides})
+                    before = self.dump(img)
+                    self.apply(img.parent, f"film={PORTRA}\n")
+                    self.apply(img.parent, f"film={GOLD}\n")
+                    self.assertNotEqual(self.dump(img), before)
+                    result = self.restore(img.parent)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assert_same_file(before, img, "restore")
+                    raw = img.read_bytes()
+                    self.assertIn("Total images restored: 0", self.restore(img.parent).stderr)
+                    self.assertEqual(img.read_bytes(), raw)
+
+    @unittest.skipUnless(HAS_TIFFFILE, "tifffile not installed")
+    def test_restore_of_photoshops_copy_with_another_programs_text(self) -> None:
+        """What stays in the IPTC block stays in its copy too, and that is no failed restore."""
+        for i, args in enumerate((["-IPTC:Keywords+=\u4ed9\u53f0"], ["-IPTC:City=\u4ed9\u53f0"])):
+            img = self.roll("a.tif", f"r{i}", exif=exif_dates(), iptc=IPTC_BLOCKS["I2_ascii"][0], copy=True)
+            self.assertEqual(self.run_here(img.parent, film=FUJI)[0], (1, 0, 0))
+            self.edit(img, *args)
+            (restored, failed, _), output = self.restore_here(img.parent)
+            self.assertEqual(failed, 0, output)
+            self.assertIn("IPTC:CodedCharacterSet", self.dump(img))
+
     def test_film_corrected_after_another_program_rewrote_the_lists(self) -> None:
         img = self.roll(exif=exif_dates())
         self.apply(img.parent, f"film={GOLD}\n")

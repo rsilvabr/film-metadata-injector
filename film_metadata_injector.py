@@ -191,9 +191,9 @@ NO_IPTC_DIGEST = hashlib.md5(b"").hexdigest()
 # The side-effect tags above (family-1 name -> the block they belong to).
 # ExifTool sets them by itself when it rewrites XMP or IPTC: XMPToolkit gets
 # its own name, and the IPTC record versions are added when missing. They are
-# put back together with a managed tag of their block, are held at their
-# current value when the restore rewrites that block, and a later change to
-# them is not worth a warning.
+# put back unless a managed tag of their block is left in place, are held at
+# their current value when the restore rewrites that block, and a later change
+# to them is not worth a warning.
 SIDE_EFFECT_TAGS: Dict[str, str] = {
     "XMP-x:XMPToolkit": "XMP-",
     "IPTC:ApplicationRecordVersion": "IPTC:",
@@ -3225,22 +3225,25 @@ def _restore_image_locked(
         except OSError as exc:
             logger.warning(f"Could not record the restore in '{backup_file}': {exc}")
 
-    # A side-effect tag goes back only together with a managed tag of its own
-    # block, and only if no managed tag of that block is being left in place.
     held: List[str] = []
+
+    def hold(tag: str) -> None:
+        """Leave a tag as it is now, and with it its copy in a TIFF's Photoshop block (ExifTool's IPTC2)."""
+        for t in (tag, re.sub(r"^IPTC:", "IPTC2:", tag)):
+            if t in targets:
+                del targets[t]
+                held.append(t)
+
+    # A side-effect tag goes back too (also alone: the runs of a corrected
+    # film can cancel out, and only ExifTool's own stamp is left of them),
+    # unless a managed tag of its block is being left in place.
     for side_tag, prefix in SIDE_EFFECT_TAGS.items():
-        if side_tag not in targets:
-            continue
-        restoring = any(t.startswith(prefix) and t not in SIDE_EFFECT_TAGS for t in targets)
-        leaving = any(t.startswith(prefix) and t not in SIDE_EFFECT_TAGS for t in left)
-        if not restoring or leaving:
-            del targets[side_tag]
-            held.append(side_tag)
+        if any(t.startswith(prefix) and t not in SIDE_EFFECT_TAGS for t in left):
+            hold(side_tag)
     if IPTC_MARK_TAG in targets and targets[IPTC_MARK_TAG][0] is None and (
             any(_block(t) == "IPTC:" for t in left) or _needs_iptc_mark(iptc[0] if iptc else b"", targets)):
         # The mark this tool added stays as long as another program's text needs it.
-        del targets[IPTC_MARK_TAG]
-        held.append(IPTC_MARK_TAG)
+        hold(IPTC_MARK_TAG)
         logger.info(f"{img_path.name}: its IPTC block stays marked as UTF-8: another program wrote text into it.")
 
     def not_back(after: Dict[str, Any]) -> str:
@@ -3252,8 +3255,8 @@ def _restore_image_locked(
         )
         return "failed"
 
-    if not any(tag not in SIDE_EFFECT_TAGS for tag in targets):
-        # Nothing managed to put back: do not rewrite the file at all.
+    if not targets:
+        # Nothing to put back: do not rewrite the file at all.
         logger.debug(f"{img_path.name}: managed tags already match the backup.")
         record_restore(current)
         return not_back(current) if unsure else "unchanged"
